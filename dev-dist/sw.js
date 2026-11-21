@@ -78,12 +78,12 @@ define(['./workbox-cd5fc262'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "/index.html",
-    "revision": "0.rmnobna64ho"
+    "revision": "0.hletoa339p"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {
     allowlist: [/^\/$/],
-    denylist: [/^\/api\//, /^\/__\//]
+    denylist: [/^\/api\//, /^\/__\//, /^\/sitemap\.xml$/, /^\/robots\.txt$/]
   }));
   workbox.registerRoute(({
     url

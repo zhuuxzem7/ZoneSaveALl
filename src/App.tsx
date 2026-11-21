@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
+  ArrowUpDown,
   Bug,
   CheckCircle2,
   ClipboardPaste,
   Clock,
   Download,
+  FileSpreadsheet,
   FolderOpen,
   Layers,
   Loader2,
@@ -17,9 +19,11 @@ import {
 import Header from './components/Header';
 import AdBanner from './components/AdBanner';
 import VideoResultCard from './components/VideoResultCard';
+import HistoryCollectionGrid from './components/HistoryCollectionGrid';
 import WatchAdsModal from './components/WatchAdsModal';
 import QrShareModal from './components/QrShareModal';
 import OfflineIndicator from './components/OfflineIndicator';
+import { FirebaseDiagnosticBanner } from './components/FirebaseDiagnosticBanner';
 import PWAInstallPromptBanner from './components/PWAInstallPromptBanner';
 import PWAUpdatePrompt from './components/PWAUpdatePrompt';
 import MediaProgressBar, { type DownloadProgressState } from './components/MediaProgressBar';
@@ -55,10 +59,16 @@ import {
   getPlatformSeoById,
   getPlatformSeoByPath,
 } from '../lib/platformSeo';
+import { downloadHistoryCsv } from './lib/exportHistoryCsv';
+import {
+  HISTORY_SORT_OPTIONS,
+  sortHistoryItems,
+  type HistorySortOrder,
+} from './lib/historySort';
+import { buildMediaBaseFilename, type FilenameMode } from './lib/downloadFilename';
 
 type ThemeMode = 'light' | 'dark';
 type HistoryFilter = 'all' | 'favorites' | SocialPlatform;
-type FilenameMode = 'default' | 'title';
 
 interface DownloadHistoryItem {
   platform: SocialPlatform;
@@ -82,6 +92,7 @@ interface BatchQueueItem {
 const THEME_STORAGE_KEY = 'zonesaveall-theme';
 const HISTORY_STORAGE_KEY = 'zonesaveall-history';
 const FILENAME_MODE_STORAGE_KEY = 'zonesaveall-filename-mode';
+const FILENAME_TIMESTAMP_STORAGE_KEY = 'zonesaveall-filename-timestamp';
 const AUTO_CLIPBOARD_STORAGE_KEY = 'zonesaveall-auto-clipboard';
 const LEGACY_THEME_KEY = 'zonesavetik-theme';
 const LEGACY_HISTORY_KEY = 'zonesavetik-history';
@@ -198,6 +209,8 @@ function ZoneSaveAllContent() {
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [historyFolderFilter, setHistoryFolderFilter] = useState<'all' | CollectionFolder>('all');
   const [historySearch, setHistorySearch] = useState('');
+  const [historySort, setHistorySort] = useState<HistorySortOrder>('recent');
+  const [csvExportNotice, setCsvExportNotice] = useState<string | null>(null);
   const [filenameMode, setFilenameMode] = useState<FilenameMode>(() => {
     try {
       const saved = localStorage.getItem(FILENAME_MODE_STORAGE_KEY);
@@ -206,6 +219,13 @@ function ZoneSaveAllContent() {
       // ignore storage errors
     }
     return 'default';
+  });
+  const [appendFilenameTimestamp, setAppendFilenameTimestamp] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(FILENAME_TIMESTAMP_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
   });
   const [autoClipboard, setAutoClipboard] = useState<boolean>(() => {
     try {
@@ -328,10 +348,13 @@ function ZoneSaveAllContent() {
     if (profile?.preferredFilenameMode) {
       setFilenameMode(profile.preferredFilenameMode);
     }
+    if (typeof profile?.appendFilenameTimestamp === 'boolean') {
+      setAppendFilenameTimestamp(profile.appendFilenameTimestamp);
+    }
     if (typeof profile?.autoClipboard === 'boolean') {
       setAutoClipboard(profile.autoClipboard);
     }
-  }, [profile?.autoClipboard, profile?.preferredFilenameMode]);
+  }, [profile?.appendFilenameTimestamp, profile?.autoClipboard, profile?.preferredFilenameMode]);
 
   const detectedPlatform = useMemo(
     () => detectPlatformFromUrl(isBatchMode ? batchInput.split(/\s+/)[0] || '' : urlInput),
@@ -381,6 +404,14 @@ function ZoneSaveAllContent() {
       // ignore storage errors
     }
   }, [filenameMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILENAME_TIMESTAMP_STORAGE_KEY, String(appendFilenameTimestamp));
+    } catch {
+      // ignore storage errors
+    }
+  }, [appendFilenameTimestamp]);
 
   useEffect(() => {
     try {
@@ -701,6 +732,18 @@ function ZoneSaveAllContent() {
     }
   };
 
+  const handleExportHistoryCsv = () => {
+    const itemsToExport = filteredHistory.length > 0 ? filteredHistory : mergedHistory;
+    if (itemsToExport.length === 0) return;
+    const { filename, count } = downloadHistoryCsv(itemsToExport, 'zonesaveall-riwayat');
+    setCsvExportNotice(`Berhasil mengekspor ${count} riwayat ke ${filename}.`);
+    window.setTimeout(() => {
+      setCsvExportNotice((prev) =>
+        prev?.includes(filename) ? null : prev
+      );
+    }, 4500);
+  };
+
   const focusInput = () => {
     inputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     inputRef.current?.focus();
@@ -742,10 +785,21 @@ function ZoneSaveAllContent() {
     }
 
     const d = directJson.data;
-    const playUrl = normalizeTikWmUrl(d.play);
-    const hdPlayUrl = normalizeTikWmUrl(d.hdplay) || playUrl;
+    const rawImages: string[] = Array.isArray(d.images)
+      ? d.images
+          .map((img: unknown) => (typeof img === 'string' ? normalizeTikWmUrl(img) : ''))
+          .filter(Boolean)
+      : [];
+    const rawPlayUrl = normalizeTikWmUrl(d.play);
+    const rawHdPlayUrl = normalizeTikWmUrl(d.hdplay);
+    const isAudioStreamUrl = (candidate: string) =>
+      /\.mp3(\?|$)|mime_type=audio_mpeg|ies-music/i.test(candidate);
+    const isPhotoPost = rawImages.length > 0 || /\/photo\/\d+/i.test(normalizedUrl);
+    const playUrl = !isPhotoPost && rawPlayUrl && !isAudioStreamUrl(rawPlayUrl) ? rawPlayUrl : '';
+    const hdPlayUrl =
+      !isPhotoPost && rawHdPlayUrl && !isAudioStreamUrl(rawHdPlayUrl) ? rawHdPlayUrl : playUrl;
     const qualityOptions = [];
-    if (hdPlayUrl && hdPlayUrl !== playUrl) {
+    if (!isPhotoPost && hdPlayUrl && hdPlayUrl !== playUrl) {
       qualityOptions.push({
         id: '1080p',
         label: '1080p Full HD',
@@ -755,7 +809,7 @@ function ZoneSaveAllContent() {
         isHd: true,
       });
     }
-    if (playUrl) {
+    if (!isPhotoPost && playUrl) {
       qualityOptions.push({
         id: '720p',
         label: hdPlayUrl !== playUrl ? '720p Standar' : 'Kualitas Asli',
@@ -769,17 +823,37 @@ function ZoneSaveAllContent() {
     return {
       platform: 'tiktok',
       id: d.id || String(Date.now()),
-      title: d.title || 'Video TikTok',
-      cover: normalizeTikWmUrl(d.cover || d.origin_cover),
-      play: hdPlayUrl,
-      hdplay: hdPlayUrl,
-      music: normalizeTikWmUrl(d.music || d.music_info?.play),
-      sdLabel: hdPlayUrl !== playUrl ? '720p Tanpa Watermark' : 'HD Tanpa Watermark',
-      hdLabel: d.hdplay ? '1080p Full HD (No Watermark)' : 'HD Tanpa Watermark',
-      qualityOptions,
-      duration: d.duration || 0,
-      size: d.hd_size || d.size || 0,
-      hdSize: d.hd_size || d.size || 0,
+      title: d.title || (isPhotoPost ? 'Slide Foto TikTok' : 'Video TikTok'),
+      cover: normalizeTikWmUrl(d.cover || d.origin_cover) || rawImages[0] || '',
+      play: isPhotoPost ? '' : hdPlayUrl,
+      hdplay: isPhotoPost ? '' : hdPlayUrl,
+      music:
+        normalizeTikWmUrl(d.music || d.music_info?.play) ||
+        (isAudioStreamUrl(rawPlayUrl) ? rawPlayUrl : '') ||
+        (isAudioStreamUrl(rawHdPlayUrl) ? rawHdPlayUrl : ''),
+      sdLabel: isPhotoPost
+        ? 'Foto 100% HD (No Watermark)'
+        : hdPlayUrl !== playUrl
+          ? '720p Tanpa Watermark'
+          : 'HD Tanpa Watermark',
+      hdLabel: isPhotoPost
+        ? 'Slide Foto 100% HD'
+        : d.hdplay && hdPlayUrl
+          ? '1080p Full HD (No Watermark)'
+          : 'HD Tanpa Watermark',
+      qualityOptions: qualityOptions.length > 0 ? qualityOptions : undefined,
+      image: rawImages[0] || undefined,
+      mediaItems:
+        rawImages.length > 0
+          ? rawImages.map((imgUrl) => ({
+              type: 'image' as const,
+              url: imgUrl,
+              thumbnail: imgUrl,
+            }))
+          : undefined,
+      duration: isPhotoPost ? 0 : d.duration || 0,
+      size: isPhotoPost ? 0 : d.hd_size || d.size || 0,
+      hdSize: isPhotoPost ? 0 : d.hd_size || d.size || 0,
       stats: {
         likes: d.digg_count ?? 0,
         comments: d.comment_count ?? 0,
@@ -1047,20 +1121,11 @@ function ZoneSaveAllContent() {
   };
 
   const buildDownloadFilename = (media: MediaDownloadResult, suffix = ''): string => {
-    if (filenameMode === 'title' && media.title) {
-      const sanitizedTitle = media.title
-        .replace(/#[\p{L}\p{N}_]+/gu, '')
-        .replace(/[^\p{L}\p{N}\s_-]/gu, '')
-        .trim()
-        .replace(/\s+/g, '_')
-        .slice(0, 48);
-      if (sanitizedTitle) {
-        return `zonesaveall_${sanitizedTitle}${suffix}`;
-      }
-    }
-    const safeUser = (media.author.uniqueId || 'user').slice(0, 24);
-    const safeId = (media.id || 'media').slice(0, 24);
-    return `zonesaveall_${media.platform}${suffix}_${safeUser}_${safeId}`;
+    return buildMediaBaseFilename(media, {
+      filenameMode,
+      appendTimestamp: appendFilenameTimestamp,
+      suffix,
+    });
   };
 
   const cancelActiveDownload = () => {
@@ -1259,7 +1324,7 @@ function ZoneSaveAllContent() {
 
   const filteredHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase();
-    return mergedHistory.filter((item) => {
+    const filtered = mergedHistory.filter((item) => {
       if (historyFilter === 'favorites' && !item.isFavorite) return false;
       if (
         historyFilter !== 'all' &&
@@ -1278,7 +1343,8 @@ function ZoneSaveAllContent() {
         item.platform.toLowerCase().includes(q)
       );
     });
-  }, [historyFilter, historyFolderFilter, historySearch, mergedHistory]);
+    return sortHistoryItems(filtered, historySort);
+  }, [historyFilter, historyFolderFilter, historySearch, historySort, mergedHistory]);
 
   const historyPlatforms = useMemo(
     () => Array.from(new Set(mergedHistory.map((item) => item.platform))),
@@ -1347,6 +1413,8 @@ function ZoneSaveAllContent() {
               void handleLoadFromHistory(item);
             }}
             onSyncFilenameMode={(mode) => setFilenameMode(mode)}
+            appendFilenameTimestamp={appendFilenameTimestamp}
+            onSyncAppendTimestamp={(enabled) => setAppendFilenameTimestamp(enabled)}
             autoClipboard={autoClipboard}
             onSyncAutoClipboard={(enabled) => setAutoClipboard(enabled)}
             onClearLocalCache={clearLocalHistoryCache}
@@ -1723,6 +1791,7 @@ function ZoneSaveAllContent() {
             media={mediaResult}
             sourceUrl={activeSourceUrl || urlInput}
             filenameMode={filenameMode}
+            appendFilenameTimestamp={appendFilenameTimestamp}
             activeDownload={activeDownload}
             onCancelDownload={cancelActiveDownload}
             onToggleFilenameMode={() =>
@@ -1796,8 +1865,23 @@ function ZoneSaveAllContent() {
 
                   <button
                     type="button"
+                    onClick={handleExportHistoryCsv}
+                    disabled={filteredHistory.length === 0}
+                    title={
+                      filteredHistory.length > 0
+                        ? `Ekspor ${filteredHistory.length} riwayat ke file CSV`
+                        : 'Tidak ada riwayat pada filter ini untuk diekspor'
+                    }
+                    className="ml-1 inline-flex items-center gap-1.5 rounded-md border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Ekspor CSV</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={clearHistory}
-                    className="ml-1 inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer py-1 px-1.5"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer py-1 px-1.5"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{hasNonFavoriteHistory ? 'Bersihkan' : 'Hapus Semua'}</span>
@@ -1805,21 +1889,62 @@ function ZoneSaveAllContent() {
                 </div>
               </div>
 
-              {/* Quick Search & Folder Filter Row */}
-              <div className="mb-3 flex flex-col sm:flex-row gap-2">
-                <div className="relative flex-1">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    value={historySearch}
-                    onChange={(e) => setHistorySearch(e.target.value)}
-                    placeholder="Cari riwayat berdasarkan judul atau kreator..."
-                    aria-label="Cari riwayat unduhan"
-                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px]"
-                  />
+              {csvExportNotice && (
+                <div
+                  role="status"
+                  className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/90 dark:bg-emerald-950/40 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{csvExportNotice}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCsvExportNotice(null)}
+                    aria-label="Tutup notifikasi ekspor"
+                    className="text-emerald-600 dark:text-emerald-400 hover:opacity-75 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
+              {/* Quick Search, Sort & Folder Filter Row */}
+              <div className="mb-3 flex flex-col lg:flex-row gap-2">
+                <div className="flex flex-1 flex-col sm:flex-row gap-2">
+                  <div className="relative flex-1">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                      placeholder="Cari riwayat berdasarkan judul atau kreator..."
+                      aria-label="Cari riwayat unduhan"
+                      className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px]"
+                    />
+                  </div>
+
+                  <div className="relative shrink-0">
+                    <ArrowUpDown
+                      className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <select
+                      value={historySort}
+                      onChange={(e) => setHistorySort(e.target.value as HistorySortOrder)}
+                      aria-label="Urutkan riwayat unduhan"
+                      className="w-full sm:w-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 py-1.5 pl-8 pr-7 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none min-h-[36px] cursor-pointer"
+                    >
+                      {HISTORY_SORT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -1875,92 +2000,13 @@ function ZoneSaveAllContent() {
                   </button>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {filteredHistory.map((item) => {
-                    const itemMeta = getPlatformMeta(item.platform);
-                    const folder = item.collectionFolder || 'Umum';
-                    return (
-                      <div
-                        key={item.id}
-                        className="flex flex-col gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-2 hover:border-blue-400 dark:hover:border-blue-600 transition-colors"
-                      >
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleLoadFromHistory(item)}
-                            className="flex flex-1 items-center gap-2.5 min-w-0 text-left cursor-pointer"
-                          >
-                            <div className="relative h-11 w-9 shrink-0 overflow-hidden rounded bg-slate-200 dark:bg-slate-800 flex items-center justify-center">
-                              {item.cover ? (
-                                <img
-                                  src={item.cover}
-                                  alt={item.authorName}
-                                  referrerPolicy="no-referrer"
-                                  className="h-full w-full object-cover"
-                                />
-                              ) : (
-                                <PlatformLogo
-                                  platform={item.platform}
-                                  className="h-4 w-4 text-slate-500"
-                                />
-                              )}
-                              <span
-                                className={`absolute bottom-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded ${itemMeta.brandBg}`}
-                              >
-                                <PlatformLogo platform={item.platform} className="h-2.5 w-2.5" />
-                              </span>
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                                {item.authorName}
-                              </p>
-                              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                                {itemMeta.shortName} · {item.title}
-                              </p>
-                            </div>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => toggleFavorite(item.id)}
-                            aria-label={item.isFavorite ? 'Hapus dari favorit' : 'Tandai favorit'}
-                            title={item.isFavorite ? 'Hapus favorit' : 'Pin favorit'}
-                            className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                              item.isFavorite
-                                ? 'text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-950/40'
-                                : 'text-slate-400 hover:text-amber-500 hover:bg-slate-200/70 dark:hover:bg-slate-800'
-                            }`}
-                          >
-                            <Star
-                              className={`h-4 w-4 ${item.isFavorite ? 'fill-current' : ''}`}
-                              aria-hidden="true"
-                            />
-                          </button>
-                        </div>
-
-                        <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 dark:border-slate-800 pt-1">
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Koleksi:
-                          </span>
-                          <select
-                            value={folder}
-                            aria-label={`Folder untuk ${item.title}`}
-                            onChange={(e) =>
-                              changeItemFolder(item.id, e.target.value as CollectionFolder)
-                            }
-                            className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:outline-none"
-                          >
-                            {COLLECTION_FOLDERS.map((f) => (
-                              <option key={f} value={f}>
-                                {f}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                <HistoryCollectionGrid
+                  items={filteredHistory}
+                  onSelectItem={handleLoadFromHistory}
+                  onToggleFavorite={(item) => toggleFavorite(item.id)}
+                  onChangeFolder={(item, folder) => changeItemFolder(item.id, folder)}
+                  folderLabel="Koleksi:"
+                />
               )}
             </div>
           </section>
@@ -2026,6 +2072,7 @@ function ZoneSaveAllContent() {
       />
 
       <OfflineIndicator />
+      <FirebaseDiagnosticBanner />
       <PWAInstallPromptBanner />
       <PWAUpdatePrompt />
 

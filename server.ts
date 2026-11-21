@@ -8,6 +8,7 @@ import { Readable } from 'stream';
 import {
   extractMediaFromUrl,
   isAllowedMediaDownloadUrl,
+  resolveDownloadReferer,
 } from './lib/mediaExtractor.ts';
 import { fetchTrendingMedia } from './lib/trendingMedia.ts';
 import {
@@ -15,6 +16,7 @@ import {
   getPlatformSeoByPath,
   PLATFORM_SEO_LIST,
 } from './lib/platformSeo.ts';
+import { processBugReportSubmission } from './lib/bugReport.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -173,6 +175,25 @@ async function startServer() {
   app.get('/api/tiktok', handleMediaLookup);
   app.post('/api/tiktok', handleMediaLookup);
 
+  app.post('/api/report', async (req, res) => {
+    try {
+      const result = await processBugReportSubmission({
+        targetUrl: typeof req.body?.targetUrl === 'string' ? req.body.targetUrl : '',
+        platform: typeof req.body?.platform === 'string' ? req.body.platform : 'umum',
+        description: typeof req.body?.description === 'string' ? req.body.description : '',
+        reporterEmail: typeof req.body?.reporterEmail === 'string' ? req.body.reporterEmail : '',
+        reporterName: typeof req.body?.reporterName === 'string' ? req.body.reporterName : '',
+      });
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Gagal mengirim laporan. Silakan coba lagi.';
+      res.status(400).json({ error: message });
+    }
+  });
+
   app.get('/api/download', async (req, res) => {
     const mediaUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     const rawFilename =
@@ -195,8 +216,11 @@ async function startServer() {
       const fetchHeaders: Record<string, string> = {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Referer: 'https://www.tikwm.com/',
       };
+      const referer = resolveDownloadReferer(mediaUrl);
+      if (referer) {
+        fetchHeaders.Referer = referer;
+      }
       if (typeof req.headers.range === 'string') {
         fetchHeaders.Range = req.headers.range;
       }
@@ -258,6 +282,8 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: { server: httpServer },
+        allowedHosts: true,
       },
       appType: 'spa',
     });

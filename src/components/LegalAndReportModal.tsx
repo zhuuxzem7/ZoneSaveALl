@@ -23,6 +23,20 @@ interface LegalAndReportModalProps {
   onClose: () => void;
 }
 
+const API_BASE = (
+  (typeof window !== 'undefined'
+    ? (window as unknown as { __ZONESAVE_API_BASE__?: string }).__ZONESAVE_API_BASE__
+    : '') || ''
+).replace(/\/$/, '');
+
+const QUICK_ISSUE_CHIPS = [
+  'Lag / Lambat',
+  'Foto / Slide gagal',
+  'Video error',
+  'Tidak 100% HD',
+  'Link tidak terbaca',
+];
+
 export default function LegalAndReportModal({
   isOpen,
   initialTab = 'privacy',
@@ -30,7 +44,7 @@ export default function LegalAndReportModal({
   prefillPlatform = 'umum',
   onClose,
 }: LegalAndReportModalProps) {
-  const { user, submitBugReport } = useAuth();
+  const { user, profile, submitBugReport } = useAuth();
   const [activeTab, setActiveTab] = useState<LegalModalTab>(initialTab);
   const [targetUrl, setTargetUrl] = useState(prefillUrl);
   const [platform, setPlatform] = useState(prefillPlatform);
@@ -52,11 +66,15 @@ export default function LegalAndReportModal({
 
   if (!isOpen) return null;
 
+  const effectiveDescription =
+    description.trim() ||
+    (targetUrl.trim() ? 'Tautan media gagal diunduh / tidak terbaca' : '');
+
   const diagnosticSummary = [
     'Laporan Kendala ZoneSaveALL',
     `Platform: ${platform || 'umum'}`,
     `Tautan: ${targetUrl || '-'}`,
-    `Kendala: ${description || '-'}`,
+    `Kendala: ${effectiveDescription || '-'}`,
   ].join('\n');
 
   const handleCopyReport = async () => {
@@ -71,31 +89,63 @@ export default function LegalAndReportModal({
 
   const handleSubmitReport = async (e: FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setReportError(null);
     setReportSuccess(null);
 
-    if (description.trim().length < 5) {
-      setReportError('Jelaskan kendala minimal 5 karakter agar mudah ditindaklanjuti.');
-      return;
-    }
-
-    if (!user?.emailVerified) {
-      await handleCopyReport();
-      setReportSuccess(
-        'Detail laporan disalin. Anda dapat mengirimkannya langsung lewat tombol CS Telegram di bawah.'
-      );
+    if (!description.trim() && !targetUrl.trim()) {
+      setReportError('Isi tautan media bermasalah atau tulis kendala singkat terlebih dahulu.');
       return;
     }
 
     setIsSubmitting(true);
     try {
-      await submitBugReport({
-        targetUrl,
-        platform,
-        description,
+      const apiPromise = fetch(`${API_BASE}/api/report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetUrl: targetUrl.trim(),
+          platform: platform || 'umum',
+          description: effectiveDescription,
+          reporterName: profile?.displayName || user?.displayName || '',
+          reporterEmail: user?.email || '',
+        }),
+      }).then(async (res) => {
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json.error || 'Gagal mengirim laporan ke server.');
+        }
+        return json as { ok?: boolean; reportId?: string; forwardedToTelegram?: boolean };
       });
+
+      const cloudPromise = user?.emailVerified
+        ? submitBugReport({
+            targetUrl,
+            platform,
+            description: effectiveDescription,
+          })
+        : Promise.resolve();
+
+      const [apiResult, cloudResult] = await Promise.allSettled([apiPromise, cloudPromise]);
+
+      if (apiResult.status === 'rejected' && cloudResult.status === 'rejected') {
+        throw apiResult.reason || cloudResult.reason;
+      }
+
+      const reportIdText =
+        apiResult.status === 'fulfilled' && apiResult.value?.reportId
+          ? ` (#${apiResult.value.reportId})`
+          : '';
+      const savedCloudNote =
+        user?.emailVerified && cloudResult.status === 'fulfilled'
+          ? ' dan tersimpan di akun Anda'
+          : '';
+
+      await handleCopyReport();
       setDescription('');
-      setReportSuccess('Laporan tersimpan ke akun Anda. Terima kasih sudah membantu menjaga layanan!');
+      setReportSuccess(
+        `Laporan${reportIdText} berhasil dikirim otomatis ke tim ZoneSaveALL${savedCloudNote}!`
+      );
     } catch (err) {
       setReportError(formatFirebaseAuthError(err));
     } finally {
@@ -283,15 +333,39 @@ export default function LegalAndReportModal({
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Jelaskan Kendala
-                </label>
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Jelaskan Kendala
+                  </label>
+                  <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                    Boleh singkat / pilih cepat
+                  </span>
+                </div>
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {QUICK_ISSUE_CHIPS.map((chip) => {
+                    const isSelected = description.trim() === chip;
+                    return (
+                      <button
+                        key={chip}
+                        type="button"
+                        onClick={() => setDescription(chip)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium border transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-blue-700 border-blue-700 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {chip}
+                      </button>
+                    );
+                  })}
+                </div>
                 <textarea
                   rows={3}
                   maxLength={600}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
-                  placeholder="Contoh: Tombol HD muncul error atau video slideshow tidak terbaca..."
+                  placeholder="Contoh: Lag, tombol HD error, atau foto slide tidak terbaca (opsional jika tautan sudah terisi)..."
                   className="w-full resize-none rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 px-3.5 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none"
                 />
               </div>
@@ -322,23 +396,28 @@ export default function LegalAndReportModal({
                   {isSubmitting ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      <span>Mengirim...</span>
-                    </>
-                  ) : user?.emailVerified ? (
-                    <>
-                      <Send className="h-4 w-4" aria-hidden="true" />
-                      <span>Kirim Laporan</span>
+                      <span>Mengirim Otomatis...</span>
                     </>
                   ) : (
                     <>
-                      {copiedReport ? (
-                        <Check className="h-4 w-4" aria-hidden="true" />
-                      ) : (
-                        <Copy className="h-4 w-4" aria-hidden="true" />
-                      )}
-                      <span>{copiedReport ? 'Detail Tersalin' : 'Salin Laporan'}</span>
+                      <Send className="h-4 w-4" aria-hidden="true" />
+                      <span>Kirim Laporan Otomatis</span>
                     </>
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleCopyReport}
+                  title="Salin detail laporan"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 py-2.5 text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer min-h-[44px]"
+                >
+                  {copiedReport ? (
+                    <Check className="h-4 w-4 text-emerald-500" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>{copiedReport ? 'Tersalin' : 'Salin'}</span>
                 </button>
 
                 <a
@@ -348,7 +427,7 @@ export default function LegalAndReportModal({
                   className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 px-4 py-2.5 text-xs sm:text-sm font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors min-h-[44px]"
                 >
                   <Send className="h-4 w-4" aria-hidden="true" />
-                  <span>Kirim ke Telegram CS</span>
+                  <span>Chat Telegram CS</span>
                 </a>
               </div>
             </form>

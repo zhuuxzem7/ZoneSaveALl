@@ -61,6 +61,9 @@ const BTCH_HEADERS = {
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 
+const MOBILE_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+
 export function normalizeUserLink(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
@@ -149,9 +152,11 @@ export function isAllowedMediaDownloadUrl(input: string): boolean {
       host.endsWith('ttwstatic.com') ||
       host.endsWith('akamaized.net') ||
       host.endsWith('rapidcdn.app') ||
+      host.endsWith('snapcdn.app') ||
       host.endsWith('savetube.vip') ||
       host.endsWith('cdninstagram.com') ||
       host.endsWith('fbcdn.net') ||
+      host.endsWith('fbsbx.com') ||
       host.endsWith('twimg.com') ||
       host.endsWith('pinimg.com') ||
       host.endsWith('googlevideo.com') ||
@@ -171,6 +176,36 @@ export function isAllowedMediaDownloadUrl(input: string): boolean {
     );
   } catch {
     return false;
+  }
+}
+
+export function resolveDownloadReferer(mediaUrl: string): string | null {
+  try {
+    const host = new URL(mediaUrl).hostname.toLowerCase();
+    if (
+      host.endsWith('tikwm.com') ||
+      host.includes('tiktokcdn') ||
+      host.endsWith('tiktokv.com') ||
+      host.endsWith('tiktok.com') ||
+      host.endsWith('byteoversea.com') ||
+      host.endsWith('muscdn.com') ||
+      host.endsWith('ibytedtos.com') ||
+      host.endsWith('ttwstatic.com')
+    ) {
+      return 'https://www.tikwm.com/';
+    }
+    if (host.endsWith('pinimg.com')) {
+      return 'https://www.pinterest.com/';
+    }
+    if (host.endsWith('cdninstagram.com')) {
+      return 'https://www.instagram.com/';
+    }
+    if (host.endsWith('fbcdn.net') || host.endsWith('fbsbx.com')) {
+      return 'https://www.facebook.com/';
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -201,6 +236,221 @@ function decodeHtmlEntities(text: string): string {
     .replace(/&gt;/g, '>');
 }
 
+function extractJwtTokenMetadata(rawUrl: string): { url?: string; filename?: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const token = parsed.searchParams.get('token');
+    if (!token || !token.includes('.')) return null;
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const jsonText = Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(jsonText) as { url?: string; filename?: string };
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function isImageMediaUrl(rawUrl: string, hintType?: string, hintLabel?: string): boolean {
+  if (!rawUrl) return false;
+  if (hintType === 'image' || hintType === 'photo') return true;
+  if (hintType === 'video') return false;
+
+  const jwtMeta = extractJwtTokenMetadata(rawUrl);
+  const checkStr = `${rawUrl} ${jwtMeta?.url || ''} ${jwtMeta?.filename || ''} ${hintLabel || ''}`;
+
+  if (/\.(mp4|mov|webm|m4v)(\?|$|&|#)/i.test(checkStr)) return false;
+  if (/\.mp4/i.test(jwtMeta?.url || '') || /\.mp4/i.test(jwtMeta?.filename || '')) return false;
+  if (/\.(jpe?g|png|webp|avif|heic)(\?|$|&|#)/i.test(checkStr)) return true;
+  if (/stype=image|\/t51\.\d+-15\/|download\s*(?:photo|image|foto|gambar)/i.test(checkStr)) {
+    return true;
+  }
+  return false;
+}
+
+function decodeSnapSavePayload(raw: string): string {
+  const m = raw.match(/\}\("([^"]+)",\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+)\)\)/);
+  if (!m) return raw;
+  const [, h, , n, tStr, eStr] = m;
+  const t = Number(tStr);
+  const e = Number(eStr);
+  const charset = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/';
+
+  const baseToDec = (d: string, fromBase: number, toBase: number): string => {
+    const g = charset.split('');
+    const hSet = g.slice(0, fromBase);
+    const iSet = g.slice(0, toBase);
+    let j = d
+      .split('')
+      .reverse()
+      .reduce((a, b, c) => {
+        const idx = hSet.indexOf(b);
+        return idx !== -1 ? a + idx * Math.pow(fromBase, c) : a;
+      }, 0);
+    let k = '';
+    while (j > 0) {
+      k = iSet[j % toBase] + k;
+      j = (j - (j % toBase)) / toBase;
+    }
+    return k || '0';
+  };
+
+  let decoded = '';
+  for (let i = 0; i < h.length; i++) {
+    let s = '';
+    while (i < h.length && h[i] !== n[e]) {
+      s += h[i];
+      i++;
+    }
+    for (let j = 0; j < n.length; j++) {
+      s = s.split(n[j]).join(String(j));
+    }
+    decoded += String.fromCharCode(Number(baseToDec(s, e, 10)) - t);
+  }
+  try {
+    return decodeURIComponent(escape(decoded));
+  } catch {
+    return decoded;
+  }
+}
+
+interface ParsedThirdPartyMedia {
+  videos: Array<{ url: string; label: string; isHd: boolean }>;
+  images: string[];
+  thumbnail: string;
+}
+
+function parseDownloaderHtmlLinks(htmlInput: string): ParsedThirdPartyMedia {
+  const html = htmlInput
+    .replace(/\\"/g, '"')
+    .replace(/\\\//g, '/')
+    .replace(/\\r\\n|\\n|\\t/g, ' ');
+
+  const videos: Array<{ url: string; label: string; isHd: boolean }> = [];
+  const images: string[] = [];
+  const seenUrls = new Set<string>();
+  let thumbnail = '';
+
+  const imgRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
+  let imgMatch: RegExpExecArray | null;
+  while ((imgMatch = imgRegex.exec(html)) !== null) {
+    const src = decodeHtmlEntities(imgMatch[1]);
+    if (
+      src.startsWith('http') &&
+      !src.includes('token=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJ1cmwiOiIi') &&
+      !/\/(icons?|logo|favicon|avatar)/i.test(src)
+    ) {
+      if (!thumbnail) thumbnail = src;
+    }
+  }
+
+  const anchorRegex = /<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = anchorRegex.exec(html)) !== null) {
+    const rawHref = decodeHtmlEntities(match[1]);
+    const labelText = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+    if (!rawHref.startsWith('http')) continue;
+    if (
+      rawHref.includes('snapsave.app/#') ||
+      rawHref.includes('fdownload.app/#') ||
+      rawHref.includes('play.google.com') ||
+      rawHref.includes('apps.apple.com')
+    ) {
+      continue;
+    }
+
+    const jwtMeta = extractJwtTokenMetadata(rawHref);
+    const resolvedForCheck = jwtMeta?.url || rawHref;
+    const isAllowed = isAllowedMediaDownloadUrl(rawHref) || isAllowedMediaDownloadUrl(resolvedForCheck);
+    if (!isAllowed) continue;
+
+    if (seenUrls.has(rawHref)) continue;
+    seenUrls.add(rawHref);
+
+    if (isImageMediaUrl(rawHref, undefined, labelText)) {
+      images.push(rawHref);
+    } else if (!/mp3|audio/i.test(labelText)) {
+      const jwtUrl = jwtMeta?.url || '';
+      const jwtName = jwtMeta?.filename || '';
+      const combinedMeta = `${rawHref} ${jwtUrl} ${jwtName} ${labelText}`;
+      const isExplicitVideo =
+        /\.(mp4|mov|webm|m4v)(\?|$|&|#)/i.test(combinedMeta) ||
+        /\b(video|mp4|1080p?|720p?|480p?|360p?|hd\s*video|sd\s*video)\b/i.test(labelText);
+
+      if (!isExplicitVideo && /fbcdn\.net|cdninstagram\.com|scontent/i.test(resolvedForCheck)) {
+        images.push(rawHref);
+      } else {
+        const isHd = /hd|1080|720/i.test(combinedMeta);
+        const label = /1080/i.test(labelText)
+          ? '1080p Full HD'
+          : /720|hd/i.test(labelText)
+            ? '720p HD'
+            : /480/i.test(labelText)
+              ? '480p SD'
+              : /360|sd/i.test(labelText)
+                ? '360p SD'
+                : isHd
+                  ? '720p HD'
+                  : 'Kualitas Standar';
+        videos.push({ url: rawHref, label, isHd });
+      }
+    }
+  }
+
+  return { videos, images, thumbnail };
+}
+
+async function querySnapSave(targetUrl: string): Promise<ParsedThirdPartyMedia | null> {
+  try {
+    const res = await fetch('https://snapsave.app/action.php?lang=en', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': BROWSER_UA,
+        Origin: 'https://snapsave.app',
+        Referer: 'https://snapsave.app/',
+      },
+      body: `url=${encodeURIComponent(targetUrl)}`,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const raw = await res.text();
+    const decoded = decodeSnapSavePayload(raw);
+    const parsed = parseDownloaderHtmlLinks(decoded);
+    if (parsed.videos.length === 0 && parsed.images.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+async function queryFDownload(targetUrl: string): Promise<ParsedThirdPartyMedia | null> {
+  try {
+    const res = await fetch('https://fdownload.app/api/ajaxSearch', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'User-Agent': BROWSER_UA,
+        'X-Requested-With': 'XMLHttpRequest',
+        Origin: 'https://fdownload.app',
+        Referer: 'https://fdownload.app/',
+      },
+      body: `q=${encodeURIComponent(targetUrl)}&lang=en&v=v2`,
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { status?: string; data?: string };
+    if (json.status !== 'ok' || !json.data) return null;
+    const parsed = parseDownloaderHtmlLinks(json.data);
+    if (parsed.videos.length === 0 && parsed.images.length === 0) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 async function extractTikTok(url: string): Promise<ExtractedMediaResult> {
   const apiUrl = `https://tikwm.com/api/?url=${encodeURIComponent(url)}&hd=1`;
   const upstream = await fetch(apiUrl, {
@@ -223,6 +473,7 @@ async function extractTikTok(url: string): Promise<ExtractedMediaResult> {
       play?: string;
       hdplay?: string;
       music?: string;
+      images?: string[];
       duration?: number;
       size?: number;
       hd_size?: number;
@@ -237,14 +488,30 @@ async function extractTikTok(url: string): Promise<ExtractedMediaResult> {
 
   if (payload.code !== 0 || !payload.data) {
     throw new Error(
-      payload.msg || 'Video TikTok tidak ditemukan atau bersifat privat.'
+      payload.msg || 'Video atau foto TikTok tidak ditemukan atau bersifat privat.'
     );
   }
 
   const d = payload.data;
-  const playUrl = normalizeTikWmUrl(d.play);
-  const hdPlayUrl = normalizeTikWmUrl(d.hdplay) || playUrl;
-  const musicUrl = normalizeTikWmUrl(d.music || d.music_info?.play);
+  const images = Array.isArray(d.images)
+    ? d.images.map((img) => normalizeTikWmUrl(img)).filter(Boolean)
+    : [];
+  const rawPlayUrl = normalizeTikWmUrl(d.play);
+  const rawHdPlayUrl = normalizeTikWmUrl(d.hdplay);
+  const isAudioStreamUrl = (candidate: string) =>
+    /\.mp3(\?|$)|mime_type=audio_mpeg|ies-music/i.test(candidate);
+  const isPhotoPost = images.length > 0 || /\/photo\/\d+/i.test(url);
+
+  const playUrl = !isPhotoPost && rawPlayUrl && !isAudioStreamUrl(rawPlayUrl) ? rawPlayUrl : '';
+  const hdPlayUrl =
+    !isPhotoPost && rawHdPlayUrl && !isAudioStreamUrl(rawHdPlayUrl)
+      ? rawHdPlayUrl
+      : playUrl;
+  const musicUrl =
+    normalizeTikWmUrl(d.music || d.music_info?.play) ||
+    (isAudioStreamUrl(rawPlayUrl) ? rawPlayUrl : '') ||
+    (isAudioStreamUrl(rawHdPlayUrl) ? rawHdPlayUrl : '');
+
   const qualityOptions: MediaQualityOption[] = [];
   if (hdPlayUrl && hdPlayUrl !== playUrl) {
     qualityOptions.push({
@@ -267,20 +534,41 @@ async function extractTikTok(url: string): Promise<ExtractedMediaResult> {
     });
   }
 
+  const mediaItems =
+    images.length > 0
+      ? images.map((img) => ({
+          type: 'image' as const,
+          url: img,
+          thumbnail: img,
+        }))
+      : undefined;
+
   return {
     platform: 'tiktok',
     id: d.id || String(Date.now()),
-    title: d.title || 'Video TikTok',
-    cover: normalizeTikWmUrl(d.cover || d.origin_cover),
-    play: hdPlayUrl,
+    title: d.title || (images.length > 0 ? 'Slide Foto TikTok' : 'Video TikTok'),
+    cover: normalizeTikWmUrl(d.cover || d.origin_cover) || images[0] || '',
+    play: playUrl ? hdPlayUrl : '',
     hdplay: hdPlayUrl,
     music: musicUrl,
-    sdLabel: hdPlayUrl !== playUrl ? '720p Tanpa Watermark' : 'HD Tanpa Watermark',
-    hdLabel: d.hdplay ? '1080p Full HD (No Watermark)' : 'HD Tanpa Watermark',
-    qualityOptions,
-    duration: d.duration || 0,
-    size: d.hd_size || d.size || 0,
-    hdSize: d.hd_size || d.size || 0,
+    sdLabel:
+      images.length > 0
+        ? 'Foto 100% HD (No Watermark)'
+        : hdPlayUrl !== playUrl
+          ? '720p Tanpa Watermark'
+          : 'HD Tanpa Watermark',
+    hdLabel:
+      images.length > 0
+        ? 'Slide Foto 100% HD'
+        : d.hdplay && hdPlayUrl
+          ? '1080p Full HD (No Watermark)'
+          : 'HD Tanpa Watermark',
+    qualityOptions: qualityOptions.length > 0 ? qualityOptions : undefined,
+    image: images[0] || undefined,
+    mediaItems,
+    duration: images.length > 0 ? 0 : d.duration || 0,
+    size: images.length > 0 ? 0 : d.hd_size || d.size || 0,
+    hdSize: images.length > 0 ? 0 : d.hd_size || d.size || 0,
     stats: {
       likes: d.digg_count ?? 0,
       comments: d.comment_count ?? 0,
@@ -296,160 +584,476 @@ async function extractTikTok(url: string): Promise<ExtractedMediaResult> {
 }
 
 async function extractInstagram(url: string): Promise<ExtractedMediaResult> {
-  const endpoint = `https://backend1.tioo.eu.org/igdl?url=${encodeURIComponent(url)}`;
-  let res: globalThis.Response;
-  try {
-    res = await fetch(endpoint, {
-      headers: BTCH_HEADERS,
-      signal: AbortSignal.timeout(25000),
-    });
-  } catch (err) {
-    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
-      throw new Error(
-        'Server Instagram sedang sibuk atau lambat merespons. Silakan klik Unduh sekali lagi.'
-      );
-    }
-    throw err;
-  }
-
-  if (!res.ok) {
-    throw new Error('Gagal mengambil media Instagram. Pastikan akun tidak privat.');
-  }
-
-  const raw = await res.json();
-  if (!Array.isArray(raw) || raw.length === 0) {
-    throw new Error(
-      'Media Instagram tidak ditemukan. Pastikan tautan Reels/Postingan bersifat publik.'
-    );
-  }
-
-  const items = raw
-    .filter((item) => item && (typeof item.nowm === 'string' || typeof item.url === 'string'))
-    .map((item) => {
-      const mediaUrl = String(item.nowm || item.hd || item.url || '');
-      const isImage =
-        mediaUrl.includes('.jpg') ||
-        mediaUrl.includes('.jpeg') ||
-        mediaUrl.includes('.webp') ||
-        mediaUrl.includes('stype=image');
-      return {
-        type: (isImage ? 'image' : 'video') as 'video' | 'image',
-        url: mediaUrl,
-        thumbnail: typeof item.thumbnail === 'string' ? item.thumbnail : '',
-      };
-    })
-    .filter((item) => Boolean(item.url));
-
-  if (items.length === 0) {
-    throw new Error('Tautan unduhan Instagram tidak tersedia.');
-  }
-
-  const firstVideo = items.find((i) => i.type === 'video');
-  const firstImage = items.find((i) => i.type === 'image');
-  const first = items[0];
-
-  const shortcodeMatch = url.match(/instagram\.com\/(?:p|reel|reels|tv)\/([^/?#]+)/i);
+  const shortcodeMatch = url.match(/instagram\.com\/(?:p|reel|reels|tv|share)\/([^/?#]+)/i);
   const igId = shortcodeMatch?.[1] || String(Date.now());
 
-  return {
-    platform: 'instagram',
-    id: igId,
-    title: 'Postingan / Reels Instagram',
-    cover: first.thumbnail || firstImage?.url || '',
-    play: firstVideo?.url || '',
-    hdplay: firstVideo?.url || '',
-    music: '',
-    sdLabel: '1080p HD (No Watermark)',
-    hdLabel: 'Kualitas Asli HD (No Watermark)',
-    qualityOptions: firstVideo?.url
-      ? [
-          {
-            id: '1080p',
-            label: '1080p Full HD (No Watermark)',
-            resolution: '1080p HD',
-            url: firstVideo.url,
-            isHd: true,
-          },
-        ]
-      : undefined,
-    image: firstImage?.url || '',
-    mediaItems: items,
-    duration: 0,
-    size: 0,
-    hdSize: 0,
-    stats: {},
-    author: {
-      nickname: 'Kreator Instagram',
-      uniqueId: 'instagram',
-      avatar: '',
-    },
+  try {
+    const endpoint = `https://backend1.tioo.eu.org/igdl?url=${encodeURIComponent(url)}`;
+    const res = await fetch(endpoint, {
+      headers: BTCH_HEADERS,
+      signal: AbortSignal.timeout(18000),
+    });
+
+    if (res.ok) {
+      const raw = await res.json();
+      if (Array.isArray(raw) && raw.length > 0) {
+        const items = raw
+          .filter(
+            (item) =>
+              item && (typeof item.nowm === 'string' || typeof item.url === 'string')
+          )
+          .map((item) => {
+            const mediaUrl = String(item.nowm || item.hd || item.url || '');
+            const hintType = typeof item.type === 'string' ? item.type : undefined;
+            const isImg = isImageMediaUrl(mediaUrl, hintType);
+            return {
+              type: (isImg ? 'image' : 'video') as 'video' | 'image',
+              url: mediaUrl,
+              thumbnail: typeof item.thumbnail === 'string' ? item.thumbnail : '',
+            };
+          })
+          .filter((item) => Boolean(item.url));
+
+        if (items.length > 0) {
+          const firstVideo = items.find((i) => i.type === 'video');
+          const firstImage = items.find((i) => i.type === 'image');
+          const first = items[0];
+
+          return {
+            platform: 'instagram',
+            id: igId,
+            title: firstVideo ? 'Postingan / Reels Instagram' : 'Foto Instagram HD',
+            cover: first.thumbnail || firstImage?.url || '',
+            play: firstVideo?.url || '',
+            hdplay: firstVideo?.url || '',
+            music: '',
+            sdLabel: firstVideo ? '1080p HD (No Watermark)' : 'Foto HD Asli',
+            hdLabel: firstVideo ? 'Kualitas Asli HD (No Watermark)' : 'Foto Kualitas Asli',
+            qualityOptions: firstVideo?.url
+              ? [
+                  {
+                    id: '1080p',
+                    label: '1080p Full HD (No Watermark)',
+                    resolution: '1080p HD',
+                    url: firstVideo.url,
+                    isHd: true,
+                  },
+                ]
+              : undefined,
+            image: firstImage?.url || '',
+            mediaItems: items,
+            duration: 0,
+            size: 0,
+            hdSize: 0,
+            stats: {},
+            author: {
+              nickname: 'Kreator Instagram',
+              uniqueId: 'instagram',
+              avatar: '',
+            },
+          };
+        }
+      }
+    }
+  } catch {
+    // Fallback to SnapSave below
+  }
+
+  const snap = await querySnapSave(url);
+  if (snap && (snap.videos.length > 0 || snap.images.length > 0)) {
+    const items = [
+      ...snap.videos.map((v) => ({
+        type: 'video' as const,
+        url: v.url,
+        thumbnail: snap.thumbnail,
+      })),
+      ...snap.images.map((img) => ({
+        type: 'image' as const,
+        url: img,
+        thumbnail: img,
+      })),
+    ];
+    const firstVideo = snap.videos[0];
+    const firstImage = snap.images[0];
+
+    return {
+      platform: 'instagram',
+      id: igId,
+      title: firstVideo ? 'Postingan / Reels Instagram' : 'Foto Instagram HD',
+      cover: snap.thumbnail || firstImage || '',
+      play: firstVideo?.url || '',
+      hdplay: firstVideo?.url || '',
+      music: '',
+      sdLabel: firstVideo ? '1080p HD (No Watermark)' : 'Foto HD Asli',
+      hdLabel: firstVideo ? 'Kualitas Asli HD (No Watermark)' : 'Foto Kualitas Asli',
+      qualityOptions: firstVideo
+        ? snap.videos.map((v, idx) => ({
+            id: idx === 0 ? '1080p' : `v${idx}`,
+            label: v.label,
+            resolution: v.isHd ? '1080p HD' : 'SD',
+            url: v.url,
+            isHd: v.isHd,
+          }))
+        : undefined,
+      image: firstImage || '',
+      mediaItems: items.length > 1 ? items : undefined,
+      duration: 0,
+      size: 0,
+      hdSize: 0,
+      stats: {},
+      author: {
+        nickname: 'Kreator Instagram',
+        uniqueId: 'instagram',
+        avatar: '',
+      },
+    };
+  }
+
+  throw new Error(
+    'Media Instagram tidak ditemukan. Pastikan tautan Reels, video, atau foto bersifat publik.'
+  );
+}
+
+function isLikelyFacebookPhotoAsset(rawUrl: string): boolean {
+  if (!rawUrl || !rawUrl.startsWith('http')) return false;
+  if (!/fbcdn\.net|fbsbx\.com/i.test(rawUrl)) return false;
+  if (
+    /static\.xx\.fbcdn|rsrc\.php|emoji|safe_image\.php|\/p\d{2}x\d{2}\/|\/s\d{2}x\d{2}\/|\/cp0\/|1x1\.gif|_s\.png/i.test(
+      rawUrl
+    )
+  ) {
+    return false;
+  }
+  return /\.(jpe?g|png|webp)(\?|$|&)/i.test(rawUrl) || /scontent/i.test(rawUrl);
+}
+
+function extractFacebookMediaFromHtml(html: string, url: string): ExtractedMediaResult | null {
+  const hdMatch =
+    html.match(/"browser_native_hd_url":"([^"]+)"/) ||
+    html.match(/"playable_url_quality_hd":"([^"]+)"/);
+  const sdMatch =
+    html.match(/"browser_native_sd_url":"([^"]+)"/) ||
+    html.match(/"playable_url":"([^"]+)"/);
+
+  const hdUrl = hdMatch ? unescapeJsonString(hdMatch[1]) : '';
+  const sdUrl = sdMatch ? unescapeJsonString(sdMatch[1]) : '';
+
+  const photoCandidates: string[] = [];
+  const pushPhoto = (candidate: string) => {
+    const clean = decodeHtmlEntities(unescapeJsonString(candidate));
+    if (isLikelyFacebookPhotoAsset(clean) && !photoCandidates.includes(clean)) {
+      photoCandidates.push(clean);
+    }
   };
+
+  for (const m of html.matchAll(
+    /"(?:viewer_image|photo_image|full_size_image|image)":\{"uri":"([^"]+)"/g
+  )) {
+    pushPhoto(m[1]);
+  }
+  const ogImgMatch =
+    html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+    html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+  if (ogImgMatch) {
+    pushPhoto(ogImgMatch[1]);
+  }
+  for (const m of html.matchAll(
+    /https?:\\?\/\\?\/scontent[^"'\s\\<>]+fbcdn\.net[^"'\s\\<>]+/gi
+  )) {
+    pushPhoto(m[0]);
+  }
+
+  const titleMatch =
+    html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']*)["']/i) ||
+    html.match(/<title>([^<]*)<\/title>/i);
+  const rawTitle = titleMatch ? decodeHtmlEntities(titleMatch[1]).trim() : '';
+  const cleanTitle =
+    rawTitle && !/^(log in|masuk|facebook)$/i.test(rawTitle) ? rawTitle : '';
+
+  const videoIdMatch = url.match(/(?:v=|videos\/|reel\/|fbid=|posts\/|pcb\.)(\d+)/);
+  const fbId = videoIdMatch?.[1] || String(Date.now());
+
+  if (hdUrl || sdUrl) {
+    const fbQualities: MediaQualityOption[] = [];
+    if (hdUrl) {
+      fbQualities.push({
+        id: '720p',
+        label: '720p / 1080p HD',
+        resolution: '720p HD',
+        url: hdUrl,
+        isHd: true,
+      });
+    }
+    if (sdUrl && sdUrl !== hdUrl) {
+      fbQualities.push({
+        id: '480p',
+        label: '480p Standar (SD)',
+        resolution: '480p',
+        url: sdUrl,
+        isHd: false,
+      });
+    }
+
+    return {
+      platform: 'facebook',
+      id: fbId,
+      title: cleanTitle || 'Video Facebook',
+      cover: photoCandidates[0] || '',
+      play: hdUrl || sdUrl,
+      hdplay: hdUrl || sdUrl,
+      music: '',
+      sdLabel: hdUrl ? 'HD 720p/1080p (No Watermark)' : 'HD',
+      hdLabel: hdUrl ? '1080p / 720p HD (No Watermark)' : 'Kualitas Terbaik HD',
+      qualityOptions: fbQualities,
+      duration: 0,
+      size: 0,
+      hdSize: 0,
+      stats: {},
+      author: {
+        nickname: 'Kreator Facebook',
+        uniqueId: 'facebook',
+        avatar: '',
+      },
+    };
+  }
+
+  if (photoCandidates.length > 0) {
+    const mediaItems =
+      photoCandidates.length > 1
+        ? photoCandidates.slice(0, 15).map((img) => ({
+            type: 'image' as const,
+            url: img,
+            thumbnail: img,
+          }))
+        : undefined;
+
+    return {
+      platform: 'facebook',
+      id: fbId,
+      title: cleanTitle || 'Foto Facebook HD',
+      cover: photoCandidates[0],
+      play: '',
+      hdplay: '',
+      music: '',
+      sdLabel: 'Foto Kualitas Asli',
+      hdLabel: 'Foto HD Asli',
+      image: photoCandidates[0],
+      mediaItems,
+      duration: 0,
+      size: 0,
+      hdSize: 0,
+      stats: {},
+      author: {
+        nickname: 'Kreator Facebook',
+        uniqueId: 'facebook',
+        avatar: '',
+      },
+    };
+  }
+
+  return null;
+}
+
+async function resolveFacebookShareUrl(url: string): Promise<string> {
+  try {
+    const parsed = new URL(url);
+    if (!/\/share\/|fb\.watch|fb\.com/i.test(parsed.pathname + parsed.hostname)) {
+      return url;
+    }
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'User-Agent': BROWSER_UA },
+      signal: AbortSignal.timeout(6000),
+    });
+    const loc = res.headers.get('location');
+    if (loc) {
+      const absLoc = loc.startsWith('http') ? loc : new URL(loc, url).toString();
+      const locUrl = new URL(absLoc);
+      if (locUrl.pathname.startsWith('/login') && locUrl.searchParams.get('next')) {
+        return locUrl.searchParams.get('next') || absLoc;
+      }
+      return absLoc;
+    }
+    return url;
+  } catch {
+    return url;
+  }
 }
 
 async function extractFacebook(url: string): Promise<ExtractedMediaResult> {
-  // Primary: direct Facebook HTML extraction (extracts true native HD and SD streams)
+  const resolvedUrl = await resolveFacebookShareUrl(url);
+  const targetCandidates = [resolvedUrl];
   try {
-    const htmlRes = await fetch(url, {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Sec-Fetch-Mode': 'navigate',
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(12000),
-    });
+    const u = new URL(resolvedUrl);
+    if (u.hostname.includes('facebook.com')) {
+      const mbasic = new URL(resolvedUrl);
+      mbasic.hostname = 'mbasic.facebook.com';
+      targetCandidates.push(mbasic.toString());
+    }
+  } catch {
+    // ignore URL transform error
+  }
+  targetCandidates.push(
+    `https://www.facebook.com/plugins/post.php?href=${encodeURIComponent(resolvedUrl)}`
+  );
 
-    if (htmlRes.ok) {
-      const html = await htmlRes.text();
-      const hdMatch =
-        html.match(/"browser_native_hd_url":"([^"]+)"/) ||
-        html.match(/"playable_url_quality_hd":"([^"]+)"/);
-      const sdMatch =
-        html.match(/"browser_native_sd_url":"([^"]+)"/) ||
-        html.match(/"playable_url":"([^"]+)"/);
+  // 1. Direct HTML extraction (videos AND photos)
+  for (const candidate of targetCandidates) {
+    try {
+      const htmlRes = await fetch(candidate, {
+        headers: {
+          'User-Agent': candidate.includes('mbasic.') ? MOBILE_UA : BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Sec-Fetch-Mode': 'navigate',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(8000),
+      });
 
-      const hdUrl = hdMatch ? unescapeJsonString(hdMatch[1]) : '';
-      const sdUrl = sdMatch ? unescapeJsonString(sdMatch[1]) : '';
+      if (htmlRes.ok && !htmlRes.url.includes('/login')) {
+        const html = await htmlRes.text();
+        const extracted = extractFacebookMediaFromHtml(html, resolvedUrl);
+        if (extracted) return extracted;
+      }
+    } catch {
+      // try next HTML candidate
+    }
+  }
 
-      if (hdUrl || sdUrl) {
-        const titleMatch =
-          html.match(/<meta property="og:title" content="([^"]*)"/) ||
-          html.match(/<title>([^<]*)<\/title>/);
-        const imageMatch = html.match(/<meta property="og:image" content="([^"]*)"/);
-        const videoIdMatch = url.match(/(?:v=|videos\/|reel\/)(\d+)/);
+  // 2. Third-party Facebook video & photo extractors (FDownload + SnapSave + btch fbdown)
+  const [fdownRes, snapRes] = await Promise.all([
+    queryFDownload(resolvedUrl),
+    querySnapSave(resolvedUrl),
+  ]);
 
-        const fbQualities: MediaQualityOption[] = [];
-        if (hdUrl) {
-          fbQualities.push({
+  const combined = fdownRes || snapRes;
+  if (combined && (combined.videos.length > 0 || combined.images.length > 0)) {
+    const hdVid = combined.videos.find((v) => v.isHd)?.url || combined.videos[0]?.url || '';
+    const sdVid =
+      combined.videos.find((v) => !v.isHd)?.url ||
+      combined.videos[combined.videos.length - 1]?.url ||
+      hdVid;
+
+    if (hdVid || sdVid) {
+      const fbQualities: MediaQualityOption[] = [];
+      combined.videos.forEach((v, idx) => {
+        fbQualities.push({
+          id: v.isHd ? (idx === 0 ? '720p' : `hd_${idx}`) : `sd_${idx}`,
+          label: `${v.label} (No Watermark)`,
+          resolution: v.isHd ? '720p HD' : '360p SD',
+          url: v.url,
+          isHd: v.isHd,
+        });
+      });
+
+      return {
+        platform: 'facebook',
+        id: String(Date.now()),
+        title: 'Video Facebook',
+        cover: combined.thumbnail || combined.images[0] || '',
+        play: hdVid || sdVid,
+        hdplay: hdVid || sdVid,
+        music: '',
+        sdLabel: 'HD 720p/1080p (No Watermark)',
+        hdLabel: '1080p / 720p HD (No Watermark)',
+        qualityOptions: fbQualities.length > 0 ? fbQualities : undefined,
+        image: combined.images.length > 1 ? combined.images[0] : undefined,
+        duration: 0,
+        size: 0,
+        hdSize: 0,
+        stats: {},
+        author: {
+          nickname: 'Kreator Facebook',
+          uniqueId: 'facebook',
+          avatar: '',
+        },
+      };
+    }
+
+    if (combined.images.length > 0) {
+      return {
+        platform: 'facebook',
+        id: String(Date.now()),
+        title: 'Foto Facebook HD',
+        cover: combined.thumbnail || combined.images[0],
+        play: '',
+        hdplay: '',
+        music: '',
+        sdLabel: 'Foto Kualitas Asli',
+        hdLabel: 'Foto HD Asli',
+        image: combined.images[0],
+        mediaItems:
+          combined.images.length > 1
+            ? combined.images.map((img) => ({
+                type: 'image' as const,
+                url: img,
+                thumbnail: img,
+              }))
+            : undefined,
+        duration: 0,
+        size: 0,
+        hdSize: 0,
+        stats: {},
+        author: {
+          nickname: 'Kreator Facebook',
+          uniqueId: 'facebook',
+          avatar: '',
+        },
+      };
+    }
+  }
+
+  // 3. Fallback: btch fbdown for videos
+  try {
+    const fallbackRes = await fetch(
+      `https://backend1.tioo.eu.org/fbdown?url=${encodeURIComponent(resolvedUrl)}`,
+      {
+        headers: BTCH_HEADERS,
+        signal: AbortSignal.timeout(12000),
+      }
+    );
+
+    if (fallbackRes.ok) {
+      const fbData = (await fallbackRes.json()) as {
+        status?: boolean;
+        Normal_video?: string;
+        HD?: string;
+      };
+
+      if (fbData.Normal_video || fbData.HD) {
+        const fbFallbackQualities: MediaQualityOption[] = [];
+        if (fbData.HD) {
+          fbFallbackQualities.push({
             id: '720p',
-            label: '720p / 1080p HD',
+            label: '720p / 1080p HD (No Watermark)',
             resolution: '720p HD',
-            url: hdUrl,
+            url: fbData.HD,
             isHd: true,
           });
         }
-        if (sdUrl && sdUrl !== hdUrl) {
-          fbQualities.push({
+        if (fbData.Normal_video && fbData.Normal_video !== fbData.HD) {
+          fbFallbackQualities.push({
             id: '480p',
             label: '480p Standar (SD)',
             resolution: '480p',
-            url: sdUrl,
+            url: fbData.Normal_video,
             isHd: false,
           });
         }
 
         return {
           platform: 'facebook',
-          id: videoIdMatch?.[1] || String(Date.now()),
-          title: titleMatch ? decodeHtmlEntities(titleMatch[1]) : 'Video Facebook',
-          cover: imageMatch ? decodeHtmlEntities(imageMatch[1]) : '',
-          play: hdUrl || sdUrl,
-          hdplay: hdUrl || sdUrl,
+          id: String(Date.now()),
+          title: 'Video Facebook',
+          cover: '',
+          play: fbData.HD || fbData.Normal_video || '',
+          hdplay: fbData.HD || fbData.Normal_video || '',
           music: '',
-          sdLabel: hdUrl ? 'HD 720p/1080p (No Watermark)' : 'HD',
-          hdLabel: hdUrl ? '1080p / 720p HD (No Watermark)' : 'Kualitas Terbaik HD',
-          qualityOptions: fbQualities,
+          sdLabel: fbData.HD ? 'HD 720p/1080p (No Watermark)' : 'HD',
+          hdLabel: fbData.HD ? '1080p / 720p HD (No Watermark)' : 'Kualitas Terbaik HD',
+          qualityOptions: fbFallbackQualities,
           duration: 0,
           size: 0,
           hdSize: 0,
@@ -463,72 +1067,12 @@ async function extractFacebook(url: string): Promise<ExtractedMediaResult> {
       }
     }
   } catch {
-    // Fallback to btch fbdown below
+    // throw friendly error below
   }
 
-  const fallbackRes = await fetch(
-    `https://backend1.tioo.eu.org/fbdown?url=${encodeURIComponent(url)}`,
-    {
-      headers: BTCH_HEADERS,
-      signal: AbortSignal.timeout(15000),
-    }
+  throw new Error(
+    'Foto atau video Facebook tidak dapat diambil. Pastikan postingan diatur ke "Publik" (bukan Teman saja / Grup Privat / Stories terkunci) lalu salin tautan postingan asli.'
   );
-
-  if (!fallbackRes.ok) {
-    throw new Error('Video Facebook tidak ditemukan atau bersifat privat.');
-  }
-
-  const fbData = (await fallbackRes.json()) as {
-    status?: boolean;
-    Normal_video?: string;
-    HD?: string;
-  };
-
-  if (!fbData.Normal_video && !fbData.HD) {
-    throw new Error('Video Facebook tidak ditemukan atau tautan tidak valid.');
-  }
-
-  const fbFallbackQualities: MediaQualityOption[] = [];
-  if (fbData.HD) {
-    fbFallbackQualities.push({
-      id: '720p',
-      label: '720p / 1080p HD (No Watermark)',
-      resolution: '720p HD',
-      url: fbData.HD,
-      isHd: true,
-    });
-  }
-  if (fbData.Normal_video && fbData.Normal_video !== fbData.HD) {
-    fbFallbackQualities.push({
-      id: '480p',
-      label: '480p Standar (SD)',
-      resolution: '480p',
-      url: fbData.Normal_video,
-      isHd: false,
-    });
-  }
-
-  return {
-    platform: 'facebook',
-    id: String(Date.now()),
-    title: 'Video Facebook',
-    cover: '',
-    play: fbData.HD || fbData.Normal_video || '',
-    hdplay: fbData.HD || fbData.Normal_video || '',
-    music: '',
-    sdLabel: fbData.HD ? 'HD 720p/1080p (No Watermark)' : 'HD',
-    hdLabel: fbData.HD ? '1080p / 720p HD (No Watermark)' : 'Kualitas Terbaik HD',
-    qualityOptions: fbFallbackQualities,
-    duration: 0,
-    size: 0,
-    hdSize: 0,
-    stats: {},
-    author: {
-      nickname: 'Kreator Facebook',
-      uniqueId: 'facebook',
-      avatar: '',
-    },
-  };
 }
 
 function getYouTubeId(url: string): string | null {
@@ -613,7 +1157,6 @@ async function extractYouTube(url: string): Promise<ExtractedMediaResult> {
 
   const info = decodeSaveTubeData(infoPayload.data);
 
-  // Request true 1080p Full HD, 720p HD, 480p SD, 360p low-data, and 320kbps/128kbps MP3
   const [hd1080Url, hd720Url, sd480Url, sd360Url, mp3HighUrl, mp3StdUrl] = await Promise.all([
     requestSaveTubeDownload(cdn, info.key, 'video', '1080').catch(() => ''),
     requestSaveTubeDownload(cdn, info.key, 'video', '720').catch(() => ''),
@@ -670,7 +1213,6 @@ async function extractYouTube(url: string): Promise<ExtractedMediaResult> {
       : sd480Url
         ? '480p SD'
         : '360p';
-  const sdLabel = sd480Url ? '480p SD' : sd360Url ? '360p' : hdLabel;
   const bestMp3Url = mp3HighUrl || mp3StdUrl;
 
   if (!sdUrl && !bestHdUrl && !bestMp3Url) {
@@ -739,6 +1281,19 @@ function parseResolutionFromTwitterUrl(url: string): string {
   return parseTwitterResolutionTier(url).label;
 }
 
+function upgradeTwitterPhotoToOrig(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.includes('twimg.com') && parsed.pathname.includes('/media/')) {
+      parsed.searchParams.set('name', 'orig');
+      return parsed.toString();
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
 async function extractTwitter(url: string): Promise<ExtractedMediaResult> {
   const match = url.match(/(?:x\.com|twitter\.com)\/([^/]+)\/status\/(\d+)/i);
   if (!match) {
@@ -785,11 +1340,13 @@ async function extractTwitter(url: string): Promise<ExtractedMediaResult> {
     throw new Error('Postingan X / Twitter tidak ditemukan.');
   }
 
-  const firstVideo = tweet.media?.videos?.[0];
-  const firstPhoto = tweet.media?.photos?.[0];
+  const videos = tweet.media?.videos || [];
+  const firstVideo = videos[0];
+  const photoUrls = (tweet.media?.photos || [])
+    .map((p) => (p.url ? upgradeTwitterPhotoToOrig(p.url) : ''))
+    .filter(Boolean);
 
   let hdUrl = firstVideo?.url || '';
-  let sdUrl = firstVideo?.url || '';
   const twitterQualities: MediaQualityOption[] = [];
 
   if (firstVideo?.variants && firstVideo.variants.length > 0) {
@@ -798,7 +1355,6 @@ async function extractTwitter(url: string): Promise<ExtractedMediaResult> {
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
     if (mp4s.length > 0) {
       hdUrl = mp4s[0].url || hdUrl;
-      sdUrl = mp4s[mp4s.length - 1].url || sdUrl;
       const seenTiers = new Set<string>();
       for (const variant of mp4s) {
         if (!variant.url) continue;
@@ -816,22 +1372,38 @@ async function extractTwitter(url: string): Promise<ExtractedMediaResult> {
     }
   }
 
-  if (!hdUrl && !firstPhoto?.url) {
+  if (!hdUrl && photoUrls.length === 0) {
     throw new Error('Postingan X / Twitter ini tidak berisi video atau gambar.');
   }
+
+  const combinedMediaItems = [
+    ...videos
+      .filter((v) => v.url)
+      .map((v) => ({
+        type: 'video' as const,
+        url: v.url as string,
+        thumbnail: v.thumbnail_url || '',
+      })),
+    ...photoUrls.map((p) => ({
+      type: 'image' as const,
+      url: p,
+      thumbnail: p,
+    })),
+  ];
 
   return {
     platform: 'twitter',
     id: tweet.id || statusId,
-    title: tweet.text || 'Postingan X / Twitter',
-    cover: firstVideo?.thumbnail_url || firstPhoto?.url || '',
+    title: tweet.text || (photoUrls.length > 0 && !hdUrl ? 'Foto X / Twitter' : 'Postingan X / Twitter'),
+    cover: firstVideo?.thumbnail_url || photoUrls[0] || '',
     play: hdUrl,
     hdplay: hdUrl,
     music: '',
-    sdLabel: hdUrl ? parseResolutionFromTwitterUrl(hdUrl) : 'HD',
-    hdLabel: hdUrl ? parseResolutionFromTwitterUrl(hdUrl) : 'HD',
-    qualityOptions: twitterQualities,
-    image: !hdUrl ? firstPhoto?.url || '' : '',
+    sdLabel: hdUrl ? parseResolutionFromTwitterUrl(hdUrl) : 'Foto HD Asli',
+    hdLabel: hdUrl ? parseResolutionFromTwitterUrl(hdUrl) : 'Foto Kualitas Asli',
+    qualityOptions: twitterQualities.length > 0 ? twitterQualities : undefined,
+    image: photoUrls[0] || undefined,
+    mediaItems: combinedMediaItems.length > 1 ? combinedMediaItems : undefined,
     duration: Math.round(firstVideo?.duration || 0),
     size: 0,
     hdSize: 0,
@@ -850,83 +1422,156 @@ async function extractTwitter(url: string): Promise<ExtractedMediaResult> {
 }
 
 async function extractPinterest(url: string): Promise<ExtractedMediaResult> {
-  const res = await fetch(
-    `https://backend1.tioo.eu.org/pinterest?url=${encodeURIComponent(url)}`,
-    {
-      headers: BTCH_HEADERS,
-      signal: AbortSignal.timeout(15000),
+  let targetUrl = url;
+  if (/pin\.it/i.test(url)) {
+    try {
+      const resolved = await fetch(url, {
+        redirect: 'follow',
+        headers: { 'User-Agent': BROWSER_UA },
+        signal: AbortSignal.timeout(7000),
+      });
+      if (resolved.url) targetUrl = resolved.url;
+    } catch {
+      // continue with original URL
     }
-  );
+  }
 
-  if (res.ok) {
-    const json = (await res.json()) as {
-      success?: boolean;
-      result?: {
-        id?: string;
-        title?: string;
-        description?: string;
-        image?: string;
-        video_url?: string;
-        videos?: {
-          V_1080P?: { url?: string };
-          V_720P?: { url?: string };
-          V_HLSV4?: { url?: string };
+  try {
+    const res = await fetch(
+      `https://backend1.tioo.eu.org/pinterest?url=${encodeURIComponent(targetUrl)}`,
+      {
+        headers: BTCH_HEADERS,
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+
+    if (res.ok) {
+      const json = (await res.json()) as {
+        success?: boolean;
+        result?: {
+          id?: string;
+          title?: string;
+          description?: string;
+          image?: string;
+          video_url?: string;
+          videos?: {
+            V_1080P?: { url?: string };
+            V_720P?: { url?: string };
+            V_HLSV4?: { url?: string };
+          };
         };
       };
-    };
 
-    if (json.success && json.result) {
-      const r = json.result;
-      const hdVideoUrl =
-        r.videos?.V_1080P?.url || r.videos?.V_720P?.url || r.video_url || '';
-      const sdVideoUrl = r.video_url || r.videos?.V_720P?.url || hdVideoUrl;
-      const imageUrl = r.image || '';
-      const pinQualities: MediaQualityOption[] = [];
-      if (r.videos?.V_1080P?.url) {
-        pinQualities.push({
-          id: '1080p',
-          label: '1080p Full HD',
-          resolution: '1080p',
-          url: r.videos.V_1080P.url,
-          isHd: true,
-        });
-      }
-      if (r.videos?.V_720P?.url && r.videos.V_720P.url !== r.videos?.V_1080P?.url) {
-        pinQualities.push({
-          id: '720p',
-          label: '720p HD',
-          resolution: '720p',
-          url: r.videos.V_720P.url,
-          isHd: true,
-        });
-      }
-      if (
-        r.video_url &&
-        r.video_url !== r.videos?.V_1080P?.url &&
-        r.video_url !== r.videos?.V_720P?.url
-      ) {
-        pinQualities.push({
-          id: '480p',
-          label: '480p Standar',
-          resolution: '480p',
-          url: r.video_url,
-          isHd: false,
-        });
-      }
+      if (json.success && json.result) {
+        const r = json.result;
+        const hdVideoUrl =
+          r.videos?.V_1080P?.url || r.videos?.V_720P?.url || r.video_url || '';
+        const imageUrl = r.image || '';
+        const pinQualities: MediaQualityOption[] = [];
+        if (r.videos?.V_1080P?.url) {
+          pinQualities.push({
+            id: '1080p',
+            label: '1080p Full HD',
+            resolution: '1080p',
+            url: r.videos.V_1080P.url,
+            isHd: true,
+          });
+        }
+        if (r.videos?.V_720P?.url && r.videos.V_720P.url !== r.videos?.V_1080P?.url) {
+          pinQualities.push({
+            id: '720p',
+            label: '720p HD',
+            resolution: '720p',
+            url: r.videos.V_720P.url,
+            isHd: true,
+          });
+        }
+        if (
+          r.video_url &&
+          r.video_url !== r.videos?.V_1080P?.url &&
+          r.video_url !== r.videos?.V_720P?.url
+        ) {
+          pinQualities.push({
+            id: '480p',
+            label: '480p Standar',
+            resolution: '480p',
+            url: r.video_url,
+            isHd: false,
+          });
+        }
 
-      if (hdVideoUrl || imageUrl) {
+        if (hdVideoUrl || imageUrl) {
+          return {
+            platform: 'pinterest',
+            id: r.id || String(Date.now()),
+            title: r.title || r.description || 'Pin Pinterest',
+            cover: imageUrl,
+            play: hdVideoUrl,
+            hdplay: hdVideoUrl,
+            music: '',
+            sdLabel: hdVideoUrl
+              ? r.videos?.V_1080P?.url
+                ? '1080p Full HD'
+                : '720p HD'
+              : 'Foto HD Asli',
+            hdLabel: hdVideoUrl
+              ? r.videos?.V_1080P?.url
+                ? '1080p Full HD'
+                : '720p HD'
+              : 'Foto Resolusi Asli',
+            qualityOptions: pinQualities.length > 0 ? pinQualities : undefined,
+            image: hdVideoUrl ? undefined : imageUrl || undefined,
+            duration: 0,
+            size: 0,
+            hdSize: 0,
+            stats: {},
+            author: {
+              nickname: 'Pinterest',
+              uniqueId: 'pinterest',
+              avatar: '',
+            },
+          };
+        }
+      }
+    }
+  } catch {
+    // Fallback to direct Pinterest HTML extraction below
+  }
+
+  // Fallback: direct Pinterest HTML scraping for photos & videos
+  try {
+    const htmlRes = await fetch(targetUrl, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(10000),
+    });
+    if (htmlRes.ok) {
+      const html = await htmlRes.text();
+      const origImgMatch =
+        html.match(/https:\/\/i\.pinimg\.com\/originals\/[^"'\s\\<>]+/i) ||
+        html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+      const videoMatch = html.match(/https:\/\/v\d*\.pinimg\.com\/videos\/[^"'\s\\<>]+\.mp4/i);
+      const titleMatch =
+        html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+        html.match(/<title>([^<]+)<\/title>/i);
+
+      const imageUrl = origImgMatch ? decodeHtmlEntities(origImgMatch[1] || origImgMatch[0]) : '';
+      const videoUrl = videoMatch ? unescapeJsonString(videoMatch[0]) : '';
+      if (imageUrl || videoUrl) {
         return {
           platform: 'pinterest',
-          id: r.id || String(Date.now()),
-          title: r.title || r.description || 'Pin Pinterest',
+          id: targetUrl.match(/pin\/(\d+)/)?.[1] || String(Date.now()),
+          title: titleMatch ? decodeHtmlEntities(titleMatch[1]) : 'Pin Pinterest',
           cover: imageUrl,
-          play: hdVideoUrl,
-          hdplay: hdVideoUrl,
+          play: videoUrl,
+          hdplay: videoUrl,
           music: '',
-          sdLabel: r.videos?.V_1080P?.url ? '1080p Full HD' : '720p HD',
-          hdLabel: r.videos?.V_1080P?.url ? '1080p Full HD' : '720p HD',
-          qualityOptions: pinQualities,
-          image: imageUrl,
+          sdLabel: videoUrl ? 'HD MP4' : 'Foto HD Asli',
+          hdLabel: videoUrl ? 'HD MP4' : 'Foto Resolusi Asli',
+          image: videoUrl ? undefined : imageUrl || undefined,
           duration: 0,
           size: 0,
           hdSize: 0,
@@ -939,6 +1584,8 @@ async function extractPinterest(url: string): Promise<ExtractedMediaResult> {
         };
       }
     }
+  } catch {
+    // ignore HTML fallback error
   }
 
   throw new Error('Media Pinterest tidak ditemukan. Pastikan tautan pin valid.');
@@ -953,13 +1600,13 @@ async function extractThreads(url: string): Promise<ExtractedMediaResult> {
         `https://backend1.tioo.eu.org/${endpoint}?url=${encodeURIComponent(canonicalUrl)}`,
         {
           headers: BTCH_HEADERS,
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(15000),
         }
       );
       if (apiRes.ok) {
         const json = (await apiRes.json()) as {
           status?: number | boolean;
-          result?: Array<{ url?: string; thumbnail?: string; wm?: string }> | {
+          result?: Array<{ url?: string; thumbnail?: string; wm?: string; type?: string }> | {
             video?: string[];
             image?: string[];
             video_urls?: Array<{ download_url?: string }>;
@@ -977,7 +1624,9 @@ async function extractThreads(url: string): Promise<ExtractedMediaResult> {
           for (const item of json.result) {
             if (!item?.url) continue;
             if (!thumb && item.thumbnail) thumb = item.thumbnail;
-            if (/\.mp4|video/i.test(item.url) || !/\.(jpe?g|png|webp)(\?|$)/i.test(item.url)) {
+            if (isImageMediaUrl(item.url, item.type)) {
+              images.push(item.url);
+            } else if (/\.mp4|video|\.m3u8/i.test(item.url) || item.type === 'video') {
               videos.push(item.url);
             } else {
               images.push(item.url);
@@ -999,19 +1648,23 @@ async function extractThreads(url: string): Promise<ExtractedMediaResult> {
 
         if (videos.length > 0 || images.length > 0) {
           const mediaItems = [
-            ...videos.map((v) => ({ type: 'video' as const, url: v, thumbnail: thumb || images[0] })),
+            ...videos.map((v) => ({
+              type: 'video' as const,
+              url: v,
+              thumbnail: thumb || images[0],
+            })),
             ...images.map((img) => ({ type: 'image' as const, url: img, thumbnail: img })),
           ];
           return {
             platform: 'threads',
             id: String(Date.now()),
-            title: 'Postingan Threads',
+            title: videos.length > 0 ? 'Postingan Threads' : 'Foto Threads HD',
             cover: thumb || images[0] || '',
             play: videos[0] || '',
             hdplay: videos[0] || '',
             music: '',
-            sdLabel: 'HD (No Watermark)',
-            hdLabel: videos[0] ? '1080p HD (No Watermark)' : undefined,
+            sdLabel: videos[0] ? 'HD (No Watermark)' : 'Foto HD Asli',
+            hdLabel: videos[0] ? '1080p HD (No Watermark)' : 'Foto Kualitas Asli',
             qualityOptions: videos[0]
               ? [
                   {
@@ -1023,7 +1676,7 @@ async function extractThreads(url: string): Promise<ExtractedMediaResult> {
                   },
                 ]
               : undefined,
-            image: videos.length === 0 ? images[0] : undefined,
+            image: images[0] || undefined,
             mediaItems: mediaItems.length > 1 ? mediaItems : undefined,
             duration: 0,
             size: 0,
@@ -1042,42 +1695,117 @@ async function extractThreads(url: string): Promise<ExtractedMediaResult> {
     }
   }
 
-  // Direct HTML fallback
+  // SnapSave fallback (supports Threads videos & photos)
+  const snap = await querySnapSave(canonicalUrl);
+  if (snap && (snap.videos.length > 0 || snap.images.length > 0)) {
+    const mediaItems = [
+      ...snap.videos.map((v) => ({
+        type: 'video' as const,
+        url: v.url,
+        thumbnail: snap.thumbnail,
+      })),
+      ...snap.images.map((img) => ({
+        type: 'image' as const,
+        url: img,
+        thumbnail: img,
+      })),
+    ];
+    return {
+      platform: 'threads',
+      id: String(Date.now()),
+      title: snap.videos.length > 0 ? 'Postingan Threads' : 'Foto Threads HD',
+      cover: snap.thumbnail || snap.images[0] || '',
+      play: snap.videos[0]?.url || '',
+      hdplay: snap.videos[0]?.url || '',
+      music: '',
+      sdLabel: snap.videos[0] ? 'HD (No Watermark)' : 'Foto HD Asli',
+      hdLabel: snap.videos[0] ? '1080p HD (No Watermark)' : 'Foto Kualitas Asli',
+      qualityOptions: snap.videos[0]
+        ? [
+            {
+              id: '1080p',
+              label: '1080p HD (No Watermark)',
+              resolution: '1080p HD',
+              url: snap.videos[0].url,
+              isHd: true,
+            },
+          ]
+        : undefined,
+      image: snap.images[0] || undefined,
+      mediaItems: mediaItems.length > 1 ? mediaItems : undefined,
+      duration: 0,
+      size: 0,
+      hdSize: 0,
+      stats: {},
+      author: {
+        nickname: 'Kreator Threads',
+        uniqueId: 'threads',
+        avatar: '',
+      },
+    };
+  }
+
+  // Direct HTML fallback (supports both videos and og:image / scontent photos)
   try {
     const htmlRes = await fetch(canonicalUrl, {
       headers: {
         'User-Agent': BROWSER_UA,
         Accept: 'text/html,application/xhtml+xml',
       },
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(10000),
     });
     if (htmlRes.ok) {
       const html = await htmlRes.text();
       const videoMatches = html.match(/https:\/\/[^"\\]+\.mp4[^"\\]*/gi) || [];
-      const cleanVideos = videoMatches.map((u) => unescapeJsonString(u));
-      const ogImgMatch = html.match(/property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+      const cleanVideos = Array.from(new Set(videoMatches.map((u) => unescapeJsonString(u))));
+      const ogImgMatch =
+        html.match(/property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+        html.match(/content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
       const cover = ogImgMatch ? decodeHtmlEntities(ogImgMatch[1]) : '';
+      const photoMatches =
+        html.match(/https:\/\/scontent[^"\\]+cdninstagram\.com[^"\\]+\.(?:jpg|jpeg|webp)[^"\\]*/gi) ||
+        [];
+      const cleanPhotos = Array.from(
+        new Set([cover, ...photoMatches.map((u) => unescapeJsonString(u))].filter(Boolean))
+      ).filter((u) => !/s150x150|s320x320|static\.cdninstagram/i.test(u));
 
-      if (cleanVideos.length > 0) {
+      if (cleanVideos.length > 0 || cleanPhotos.length > 0) {
+        const mediaItems = [
+          ...cleanVideos.map((v) => ({
+            type: 'video' as const,
+            url: v,
+            thumbnail: cover || cleanPhotos[0],
+          })),
+          ...cleanPhotos.map((img) => ({
+            type: 'image' as const,
+            url: img,
+            thumbnail: img,
+          })),
+        ];
+
         return {
           platform: 'threads',
           id: String(Date.now()),
-          title: 'Video Threads',
-          cover,
-          play: cleanVideos[0],
-          hdplay: cleanVideos[0],
+          title: cleanVideos.length > 0 ? 'Video Threads' : 'Foto Threads HD',
+          cover: cover || cleanPhotos[0] || '',
+          play: cleanVideos[0] || '',
+          hdplay: cleanVideos[0] || '',
           music: '',
-          sdLabel: 'HD (No Watermark)',
-          hdLabel: '1080p HD (No Watermark)',
-          qualityOptions: [
-            {
-              id: '1080p',
-              label: '1080p HD (No Watermark)',
-              resolution: '1080p HD',
-              url: cleanVideos[0],
-              isHd: true,
-            },
-          ],
+          sdLabel: cleanVideos[0] ? 'HD (No Watermark)' : 'Foto HD Asli',
+          hdLabel: cleanVideos[0] ? '1080p HD (No Watermark)' : 'Foto Kualitas Asli',
+          qualityOptions: cleanVideos[0]
+            ? [
+                {
+                  id: '1080p',
+                  label: '1080p HD (No Watermark)',
+                  resolution: '1080p HD',
+                  url: cleanVideos[0],
+                  isHd: true,
+                },
+              ]
+            : undefined,
+          image: cleanPhotos[0] || undefined,
+          mediaItems: mediaItems.length > 1 ? mediaItems : undefined,
           duration: 0,
           size: 0,
           hdSize: 0,
@@ -1125,7 +1853,6 @@ async function extractCapCut(url: string): Promise<ExtractedMediaResult> {
 
     const html = await headRes.text();
 
-    // Priority 1: Direct HTML clean non-watermarked template streams
     const noWmHtmlMatch =
       html.match(/"without_watermark_url"\s*:\s*"([^"]+\.mp4[^"]*)"/i) ||
       html.match(/"original_video_url"\s*:\s*"([^"]+\.mp4[^"]*)"/i) ||
@@ -1175,7 +1902,6 @@ async function extractCapCut(url: string): Promise<ExtractedMediaResult> {
       };
     }
 
-    // Priority 2: Upstream CapCut extractors prioritizing explicit no-watermark HD streams
     for (const endpoint of ['capcut', 'aio']) {
       try {
         const apiRes = await fetch(

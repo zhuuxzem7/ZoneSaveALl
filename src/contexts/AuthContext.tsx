@@ -68,6 +68,7 @@ export interface UserProfileData {
   photoDataUrl?: string;
   bio?: string;
   preferredFilenameMode?: 'default' | 'title';
+  appendFilenameTimestamp?: boolean;
   autoClipboard?: boolean;
 }
 
@@ -105,6 +106,7 @@ interface AuthContextValue {
     bio: string;
     photoDataUrl?: string;
     preferredFilenameMode?: 'default' | 'title';
+    appendFilenameTimestamp?: boolean;
     autoClipboard?: boolean;
   }) => Promise<void>;
   changeOrSetPassword: (params: {
@@ -200,6 +202,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         photoDataUrl: nextUser.photoURL || '',
         bio: '',
         preferredFilenameMode: 'default',
+        appendFilenameTimestamp: false,
         autoClipboard: true,
       };
       setProfile(fallbackProfile);
@@ -216,6 +219,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               photoDataUrl: (fallbackProfile.photoDataUrl || '').slice(0, 250000),
               bio: '',
               preferredFilenameMode: 'default',
+              appendFilenameTimestamp: false,
               autoClipboard: true,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -246,6 +250,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             photoDataUrl: typeof d.photoDataUrl === 'string' ? d.photoDataUrl : user.photoURL || '',
             bio: typeof d.bio === 'string' ? d.bio : '',
             preferredFilenameMode: d.preferredFilenameMode === 'title' ? 'title' : 'default',
+            appendFilenameTimestamp:
+              typeof d.appendFilenameTimestamp === 'boolean' ? d.appendFilenameTimestamp : false,
             autoClipboard: typeof d.autoClipboard === 'boolean' ? d.autoClipboard : true,
           });
         }
@@ -432,6 +438,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       bio: string;
       photoDataUrl?: string;
       preferredFilenameMode?: 'default' | 'title';
+      appendFilenameTimestamp?: boolean;
       autoClipboard?: boolean;
     }) => {
       const current = auth.currentUser;
@@ -442,6 +449,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const safeBio = updates.bio.trim().slice(0, 160);
       const safePhoto = (updates.photoDataUrl ?? profile?.photoDataUrl ?? '').slice(0, 250000);
       const safeFilenameMode = updates.preferredFilenameMode || 'default';
+      const safeAppendTimestamp =
+        typeof updates.appendFilenameTimestamp === 'boolean'
+          ? updates.appendFilenameTimestamp
+          : profile?.appendFilenameTimestamp ?? false;
       const safeAutoClipboard =
         typeof updates.autoClipboard === 'boolean'
           ? updates.autoClipboard
@@ -459,6 +470,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         photoDataUrl: safePhoto,
         bio: safeBio,
         preferredFilenameMode: safeFilenameMode,
+        appendFilenameTimestamp: safeAppendTimestamp,
         autoClipboard: safeAutoClipboard,
       }));
 
@@ -474,6 +486,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               photoDataUrl: safePhoto,
               bio: safeBio,
               preferredFilenameMode: safeFilenameMode,
+              appendFilenameTimestamp: safeAppendTimestamp,
               autoClipboard: safeAutoClipboard,
               updatedAt: serverTimestamp(),
             });
@@ -485,6 +498,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               photoDataUrl: safePhoto,
               bio: safeBio,
               preferredFilenameMode: safeFilenameMode,
+              appendFilenameTimestamp: safeAppendTimestamp,
               autoClipboard: safeAutoClipboard,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
@@ -495,7 +509,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [profile?.autoClipboard, profile?.photoDataUrl]
+    [profile?.appendFilenameTimestamp, profile?.autoClipboard, profile?.photoDataUrl]
   );
 
   const changeOrSetPassword = useCallback(
@@ -640,6 +654,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           photoDataUrl: (current.photoURL || '').slice(0, 250000),
           bio: '',
           preferredFilenameMode: 'default',
+          appendFilenameTimestamp: false,
           autoClipboard: true,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -741,10 +756,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!current || !current.emailVerified) {
         throw new Error('Login & verifikasi email untuk menyimpan laporan ke cloud.');
       }
-      const cleanDesc = report.description.trim().slice(0, 600);
-      if (cleanDesc.length < 5) {
-        throw new Error('Deskripsi kendala minimal 5 karakter.');
-      }
+      const rawDesc = report.description.trim();
+      const baseDesc = rawDesc || 'Tautan media bermasalah / gagal diunduh';
+      const cleanDesc = (baseDesc.length < 5 ? `Kendala: ${baseDesc}` : baseDesc).slice(0, 600);
       const reportId = `rep_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const userRef = doc(db, 'users', current.uid);
       const reportRef = doc(db, 'users', current.uid, 'reports', reportId);
@@ -763,6 +777,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             photoDataUrl: (current.photoURL || '').slice(0, 250000),
             bio: '',
             preferredFilenameMode: 'default',
+            appendFilenameTimestamp: false,
             autoClipboard: true,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),

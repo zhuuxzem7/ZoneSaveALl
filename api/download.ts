@@ -1,6 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { Readable } from 'stream';
-import { isAllowedMediaDownloadUrl } from '../lib/mediaExtractor.js';
+import {
+  isAllowedMediaDownloadUrl,
+  resolveDownloadReferer,
+} from '../lib/mediaExtractor.js';
 
 interface VercelResponse extends ServerResponse {
   status: (code: number) => VercelResponse;
@@ -38,8 +41,11 @@ export default async function handler(req: IncomingMessage, res: VercelResponse)
     const fetchHeaders: Record<string, string> = {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-      Referer: 'https://www.tikwm.com/',
     };
+    const referer = resolveDownloadReferer(mediaUrl);
+    if (referer) {
+      fetchHeaders.Referer = referer;
+    }
     if (typeof req.headers.range === 'string') {
       fetchHeaders.Range = req.headers.range;
     }

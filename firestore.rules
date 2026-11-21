@@ -39,6 +39,7 @@ service cloud.firestore {
           'photoDataUrl',
           'bio',
           'preferredFilenameMode',
+          'appendFilenameTimestamp',
           'autoClipboard',
           'createdAt',
           'updatedAt'
@@ -56,6 +57,7 @@ service cloud.firestore {
         && (!('photoDataUrl' in data) || (data.photoDataUrl is string && data.photoDataUrl.size() <= 250000))
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 160))
         && (!('preferredFilenameMode' in data) || (data.preferredFilenameMode is string && data.preferredFilenameMode in ['default', 'title']))
+        && (!('appendFilenameTimestamp' in data) || data.appendFilenameTimestamp is bool)
         && (!('autoClipboard' in data) || data.autoClipboard is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -176,6 +178,7 @@ service cloud.firestore {
           'photoDataUrl',
           'bio',
           'preferredFilenameMode',
+          'appendFilenameTimestamp',
           'autoClipboard',
           'updatedAt'
         ]);

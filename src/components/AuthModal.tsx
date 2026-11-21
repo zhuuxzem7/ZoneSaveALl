@@ -32,18 +32,22 @@ export default function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
   const handleGoogleLogin = async () => {
     setError(null);
     setNotice(null);
+    setAuthErrorCode(null);
     setIsGoogleLoading(true);
     try {
       await signInWithGoogle();
       onSuccess?.();
       onClose();
-    } catch (err) {
+    } catch (err: unknown) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code) : '';
+      setAuthErrorCode(code);
       setError(formatFirebaseAuthError(err));
     } finally {
       setIsGoogleLoading(false);
@@ -89,7 +93,9 @@ export default function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps
         onSuccess?.();
         onClose();
       }
-    } catch (err) {
+    } catch (err: unknown) {
+      const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: string }).code) : '';
+      setAuthErrorCode(code);
       setError(formatFirebaseAuthError(err));
     } finally {
       setIsSubmitting(false);
@@ -312,10 +318,37 @@ export default function AuthModal({ isOpen, onClose, onSuccess }: AuthModalProps
           {error && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3 py-2.5 text-xs text-red-700 dark:text-red-300"
+              className="flex flex-col gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3 text-xs text-red-700 dark:text-red-300"
             >
-              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-              <span>{error}</span>
+              <div className="flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{error}</span>
+              </div>
+              {authErrorCode === 'auth/unauthorized-domain' && (
+                <div className="mt-1 pl-6 flex flex-col gap-1.5 text-[11px]">
+                  <p className="font-medium text-red-800 dark:text-red-200">
+                    Domain Anda belum terdaftar di daftar Authorized domains Firebase.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href="https://console.firebase.google.com/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-lg bg-red-600 hover:bg-red-700 text-white px-2.5 py-1 font-semibold transition-colors"
+                    >
+                      Buka Firebase Console &rarr;
+                    </a>
+                    <a
+                      href="https://firebase.google.com/docs/auth/web/hosting"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline text-red-700 dark:text-red-300 hover:text-red-900 dark:hover:text-red-100"
+                    >
+                      Panduan Dokumentasi
+                    </a>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

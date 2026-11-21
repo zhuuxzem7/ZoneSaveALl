@@ -23,13 +23,15 @@
 }
 
 @keyframes result-card-enter {
-  from {
+  0% {
     opacity: 0;
-    transform: translate3d(0, 18px, 0) scale(0.99);
+    transform: translate3d(0, 24px, 0) scale(0.97);
+    filter: blur(6px);
   }
-  to {
+  100% {
     opacity: 1;
     transform: translate3d(0, 0, 0) scale(1);
+    filter: blur(0);
   }
 }
 
@@ -55,7 +57,7 @@
 }
 
 .animate-result-enter {
-  animation: result-card-enter 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: result-card-enter 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.25) both;
 }
 
 .animate-progress-shimmer {

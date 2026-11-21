@@ -38,6 +38,10 @@
           "enum": ["default", "title"],
           "description": "Preferred downloaded filename format."
         },
+        "appendFilenameTimestamp": {
+          "type": "boolean",
+          "description": "Whether to automatically append a unique timestamp suffix to downloaded filenames."
+        },
         "autoClipboard": {
           "type": "boolean",
           "description": "Whether automatic clipboard URL detection is enabled."

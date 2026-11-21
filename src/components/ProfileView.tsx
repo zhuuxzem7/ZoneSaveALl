@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent 
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowUpDown,
   Bug,
   Camera,
   Check,
@@ -10,6 +11,7 @@ import {
   Clock,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   FolderOpen,
   KeyRound,
   Loader2,
@@ -22,7 +24,6 @@ import {
   Share2,
   ShieldCheck,
   SlidersHorizontal,
-  Star,
   Trash2,
   User as UserIcon,
 } from 'lucide-react';
@@ -33,13 +34,22 @@ import {
   type CloudHistoryItem,
   type CollectionFolder,
 } from '../contexts/AuthContext';
-import { getPlatformMeta, PlatformLogo } from './PlatformLogo';
+import { getPlatformMeta } from './PlatformLogo';
+import HistoryCollectionGrid from './HistoryCollectionGrid';
 import type { LegalModalTab } from './LegalAndReportModal';
+import { downloadHistoryCsv } from '../lib/exportHistoryCsv';
+import {
+  HISTORY_SORT_OPTIONS,
+  sortHistoryItems,
+  type HistorySortOrder,
+} from '../lib/historySort';
 
 interface ProfileViewProps {
   onBack: () => void;
   onSelectMediaItem: (item: CloudHistoryItem) => void;
   onSyncFilenameMode?: (mode: 'default' | 'title') => void;
+  appendFilenameTimestamp: boolean;
+  onSyncAppendTimestamp?: (enabled: boolean) => void;
   autoClipboard: boolean;
   onSyncAutoClipboard?: (enabled: boolean) => void;
   onClearLocalCache?: () => void;
@@ -86,6 +96,8 @@ export default function ProfileView({
   onBack,
   onSelectMediaItem,
   onSyncFilenameMode,
+  appendFilenameTimestamp,
+  onSyncAppendTimestamp,
   autoClipboard,
   onSyncAutoClipboard,
   onClearLocalCache,
@@ -117,6 +129,9 @@ export default function ProfileView({
   const [preferredFilenameMode, setPreferredFilenameMode] = useState<'default' | 'title'>(
     profile?.preferredFilenameMode || 'default'
   );
+  const [timestampEnabled, setTimestampEnabled] = useState<boolean>(
+    profile?.appendFilenameTimestamp ?? appendFilenameTimestamp
+  );
   const [clipboardEnabled, setClipboardEnabled] = useState<boolean>(
     profile?.autoClipboard ?? autoClipboard
   );
@@ -141,6 +156,7 @@ export default function ProfileView({
 
   const [cloudSearch, setCloudSearch] = useState('');
   const [cloudFolderFilter, setCloudFolderFilter] = useState<'all' | CollectionFolder>('all');
+  const [cloudSort, setCloudSort] = useState<HistorySortOrder>('recent');
   const [isSyncingLocal, setIsSyncingLocal] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [sharedApp, setSharedApp] = useState(false);
@@ -151,6 +167,9 @@ export default function ProfileView({
     setBio(profile.bio || '');
     setPhotoDataUrl(profile.photoDataUrl || '');
     setPreferredFilenameMode(profile.preferredFilenameMode || 'default');
+    if (typeof profile.appendFilenameTimestamp === 'boolean') {
+      setTimestampEnabled(profile.appendFilenameTimestamp);
+    }
     if (typeof profile.autoClipboard === 'boolean') {
       setClipboardEnabled(profile.autoClipboard);
     }
@@ -212,7 +231,7 @@ export default function ProfileView({
 
   const filteredCloudHistory = useMemo(() => {
     const q = cloudSearch.trim().toLowerCase();
-    return cloudHistory.filter((item) => {
+    const filtered = cloudHistory.filter((item) => {
       const folder = item.collectionFolder || 'Umum';
       if (cloudFolderFilter !== 'all' && folder !== cloudFolderFilter) return false;
       if (!q) return true;
@@ -223,7 +242,8 @@ export default function ProfileView({
         item.platform.toLowerCase().includes(q)
       );
     });
-  }, [cloudFolderFilter, cloudHistory, cloudSearch]);
+    return sortHistoryItems(filtered, cloudSort);
+  }, [cloudFolderFilter, cloudHistory, cloudSearch, cloudSort]);
 
   if (!user) return null;
 
@@ -240,6 +260,7 @@ export default function ProfileView({
         bio,
         photoDataUrl: compressed,
         preferredFilenameMode,
+        appendFilenameTimestamp: timestampEnabled,
       });
       setProfileNotice('Foto profil berhasil diperbarui.');
     } catch (err) {
@@ -262,6 +283,7 @@ export default function ProfileView({
         bio,
         photoDataUrl: user.photoURL,
         preferredFilenameMode,
+        appendFilenameTimestamp: timestampEnabled,
       });
       setProfileNotice('Foto dikembalikan ke foto akun Google.');
     } catch (err) {
@@ -285,15 +307,40 @@ export default function ProfileView({
         bio,
         photoDataUrl,
         preferredFilenameMode,
+        appendFilenameTimestamp: timestampEnabled,
         autoClipboard: clipboardEnabled,
       });
       onSyncFilenameMode?.(preferredFilenameMode);
+      onSyncAppendTimestamp?.(timestampEnabled);
       onSyncAutoClipboard?.(clipboardEnabled);
       setProfileNotice('Perubahan nama & profil berhasil disimpan.');
     } catch (err) {
       setProfileError(formatFirebaseAuthError(err));
     } finally {
       setIsSavingProfile(false);
+    }
+  };
+
+  const handleToggleAppendTimestamp = async () => {
+    const next = !timestampEnabled;
+    setTimestampEnabled(next);
+    onSyncAppendTimestamp?.(next);
+    setProfileNotice(
+      next
+        ? 'Stempel waktu otomatis pada nama file diaktifkan.'
+        : 'Stempel waktu otomatis pada nama file dimatikan.'
+    );
+    try {
+      await updateUserProfile({
+        displayName: displayName || profile?.displayName || 'Pengguna',
+        bio,
+        photoDataUrl,
+        preferredFilenameMode,
+        appendFilenameTimestamp: next,
+        autoClipboard: clipboardEnabled,
+      });
+    } catch {
+      // local preference already applied
     }
   };
 
@@ -310,6 +357,7 @@ export default function ProfileView({
         bio,
         photoDataUrl,
         preferredFilenameMode,
+        appendFilenameTimestamp: timestampEnabled,
         autoClipboard: next,
       });
     } catch {
@@ -641,6 +689,46 @@ export default function ProfileView({
                 Sesuai Judul Video
               </button>
             </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={timestampEnabled}
+              onClick={handleToggleAppendTimestamp}
+              className="mt-2.5 flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5 text-left hover:border-blue-400 dark:hover:border-blue-600 transition-colors cursor-pointer"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Clock
+                  className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Tambah Stempel Waktu (Timestamp)
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Beri waktu unik otomatis agar file tidak tertimpa saat diunduh ulang.
+                  </p>
+                  <p className="mt-1 font-mono text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                    Contoh:{' '}
+                    <span className="text-slate-700 dark:text-slate-200 font-semibold">
+                      {preferredFilenameMode === 'title'
+                        ? `zonesaveall_Judul_Video${timestampEnabled ? '_20261121_141500' : ''}.mp4`
+                        : `zonesaveall_tiktok_kreator_123${timestampEnabled ? '_20261121_141500' : ''}.mp4`}
+                    </span>
+                  </p>
+                </div>
+              </div>
+              <span
+                className={`shrink-0 rounded-md px-2 py-1 text-[11px] font-bold ${
+                  timestampEnabled
+                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                }`}
+              >
+                {timestampEnabled ? 'Aktif' : 'Nonaktif'}
+              </span>
+            </button>
           </div>
 
           {profileError && (
@@ -971,6 +1059,23 @@ export default function ProfileView({
             <span>Koleksi &amp; Riwayat Akun ({filteredCloudHistory.length})</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {filteredCloudHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const { filename, count } = downloadHistoryCsv(
+                    filteredCloudHistory,
+                    'zonesaveall-arsip-cloud'
+                  );
+                  setSettingsNotice(`Berhasil mengekspor ${count} riwayat cloud ke ${filename}.`);
+                }}
+                title={`Ekspor ${filteredCloudHistory.length} riwayat cloud ke CSV`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 px-2.5 py-1 text-xs font-semibold text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Ekspor CSV ({filteredCloudHistory.length})</span>
+              </button>
+            )}
             {localUnsyncedCount > 0 && user.emailVerified && onSyncLocalToCloud && (
               <button
                 type="button"
@@ -999,20 +1104,41 @@ export default function ProfileView({
         </div>
 
         {cloudHistory.length > 0 && (
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <div className="relative flex-1">
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                value={cloudSearch}
-                onChange={(e) => setCloudSearch(e.target.value)}
-                placeholder="Cari judul, kreator, atau platform..."
-                aria-label="Cari koleksi cloud"
-                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 py-2 pl-8 pr-3 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[38px]"
-              />
+          <div className="flex flex-col lg:flex-row gap-2.5">
+            <div className="flex flex-1 flex-col sm:flex-row gap-2">
+              <div className="relative flex-1">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={cloudSearch}
+                  onChange={(e) => setCloudSearch(e.target.value)}
+                  placeholder="Cari judul, kreator, atau platform..."
+                  aria-label="Cari koleksi cloud"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 py-2 pl-8 pr-3 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[38px]"
+                />
+              </div>
+
+              <div className="relative shrink-0">
+                <ArrowUpDown
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400"
+                  aria-hidden="true"
+                />
+                <select
+                  value={cloudSort}
+                  onChange={(e) => setCloudSort(e.target.value as HistorySortOrder)}
+                  aria-label="Urutkan koleksi cloud"
+                  className="w-full sm:w-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 py-2 pl-8 pr-7 text-xs font-semibold text-slate-700 dark:text-slate-200 focus:border-blue-500 focus:outline-none min-h-[38px] cursor-pointer"
+                >
+                  {HISTORY_SORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1069,104 +1195,16 @@ export default function ProfileView({
             )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {filteredCloudHistory.slice(0, 12).map((item) => {
-              const meta = getPlatformMeta(item.platform);
-              const folder = item.collectionFolder || 'Umum';
-              return (
-                <div
-                  key={item.id}
-                  className="flex flex-col gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-2.5 hover:border-blue-400 dark:hover:border-blue-600 transition-colors"
-                >
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onSelectMediaItem(item)}
-                      className="flex flex-1 items-center gap-2.5 min-w-0 text-left cursor-pointer"
-                    >
-                      <div className="relative h-11 w-9 shrink-0 overflow-hidden rounded-lg bg-slate-200 dark:bg-slate-800 flex items-center justify-center">
-                        {item.cover ? (
-                          <img
-                            src={item.cover}
-                            alt={item.authorName}
-                            referrerPolicy="no-referrer"
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <PlatformLogo platform={item.platform} className="h-4 w-4 text-slate-500" />
-                        )}
-                        <span
-                          className={`absolute bottom-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded ${meta.brandBg}`}
-                        >
-                          <PlatformLogo platform={item.platform} className="h-2.5 w-2.5" />
-                        </span>
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                          {item.authorName}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                          {meta.shortName} · {item.title}
-                        </p>
-                      </div>
-                    </button>
-
-                    {user.emailVerified && (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => void toggleCloudFavorite(item.id, !item.isFavorite)}
-                          aria-label={item.isFavorite ? 'Hapus dari favorit' : 'Tandai favorit'}
-                          title={item.isFavorite ? 'Hapus favorit' : 'Tandai favorit'}
-                          className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors cursor-pointer ${
-                            item.isFavorite
-                              ? 'text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-950/40'
-                              : 'text-slate-400 hover:text-amber-500 hover:bg-slate-200/70 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          <Star
-                            className={`h-3.5 w-3.5 ${item.isFavorite ? 'fill-current' : ''}`}
-                            aria-hidden="true"
-                          />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void removeCloudItem(item.id)}
-                          aria-label={`Hapus ${item.title} dari cloud`}
-                          title="Hapus dari cloud"
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {user.emailVerified && (
-                    <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 dark:border-slate-800 pt-1.5">
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Folder:
-                      </span>
-                      <select
-                        value={folder}
-                        aria-label={`Pilih folder untuk ${item.title}`}
-                        onChange={(e) =>
-                          void updateCloudFolder(item.id, e.target.value as CollectionFolder)
-                        }
-                        className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 focus:outline-none"
-                      >
-                        {COLLECTION_FOLDERS.map((f) => (
-                          <option key={f} value={f}>
-                            {f}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          <HistoryCollectionGrid
+            items={filteredCloudHistory.slice(0, 12)}
+            onSelectItem={onSelectMediaItem}
+            showFavoriteButton={Boolean(user.emailVerified)}
+            showFolderSelect={Boolean(user.emailVerified)}
+            onToggleFavorite={(item) => void toggleCloudFavorite(item.id, !item.isFavorite)}
+            onRemoveItem={(item) => void removeCloudItem(item.id)}
+            onChangeFolder={(item, folder) => void updateCloudFolder(item.id, folder)}
+            folderLabel="Folder:"
+          />
         )}
       </div>
     </section>
